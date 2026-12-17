@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<!-- 由 src/ 构建生成，请勿直接编辑 index.html；修改后运行 npm run build -->
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>盯盘台 · 自选股实时行情</title>
+<link rel="icon" id="favicon" href="data:,">
+<style>/*__BUILD_CSS__*/</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-logo">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+        <path d="M3 17l5-6 4 4 6-8 3 4" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M16 7h5v5" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </div>
+    <div>
+      <h1>盯盘台</h1>
+      <p>自选股实时行情终端</p>
+    </div>
+  </div>
+  <div class="index-bar" id="indexBar"></div>
+  <nav class="main-nav" id="mainNav">
+    <button type="button" data-nav="stock" class="active" title="盯盘（快捷键 1）">盯盘</button>
+    <button type="button" data-nav="market" title="大盘（快捷键 2）">大盘</button>
+  </nav>
+  <div class="top-right">
+    <span class="market-status"><span class="status-dot" id="statusDot"></span><span id="marketStatusText">连接中…</span></span>
+    <span class="last-update" id="lastUpdate"></span>
+    <button class="tb-btn" id="lowFreqBtn" title="低频模式：把刷新降到 1 分钟/次（页面隐藏时 5 分钟）">低频</button>
+    <button class="tb-btn alert-btn" id="watchCfgBtn" title="提醒中心：关键位、涨跌停、资金与提醒记录">提醒<span class="bell-badge" id="alertCount" style="display:none">0</span></button>
+    <span class="refresh-hint" id="refreshHint">每 1 秒刷新</span>
+    <div class="user-menu" id="userMenu">
+      <button class="user-chip" id="userChip" type="button" title="账户">
+        <span class="user-avatar" id="userAvatar">·</span>
+        <span class="user-name" id="userName">账户</span>
+        <svg class="user-caret" width="10" height="10" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="user-pop" id="userPop">
+        <div class="up-info"><b id="userFullName">账户</b><span>本机账户 · 数据仅存于浏览器</span></div>
+        <button type="button" id="btnPwd">修改密码</button>
+        <button type="button" id="btnExport">导出数据备份</button>
+        <button type="button" id="btnImport">导入数据备份</button>
+        <button type="button" id="btnDiag">诊断信息</button>
+        <button type="button" id="btnLogout" class="danger">退出登录</button>
+        <div class="up-hint">快捷键：1 盯盘 · 2 大盘 · ↑↓ 切股 · [ ] 切副图</div>
+        <input type="file" id="importFile" accept="application/json,.json" style="display:none">
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="app">
+  <aside class="side">
+    <div class="side-head"><span>自选股<i class="side-count" id="wlCount">0</i></span><button id="addBtn" title="添加股票（输入6位代码）">＋</button></div>
+    <div class="side-sum" id="sideSum">等待行情…</div>
+    <div class="side-list" id="sideList"></div>
+    <div class="side-add" id="sideAdd">
+      <input id="addInput" placeholder="输入代码或中文名称" maxlength="10">
+      <div class="sug-list" id="sugList"></div>
+      <div class="row"><button class="primary" id="addOk">添加</button><button id="addCancel">取消</button></div>
+      <div class="hint" id="addHint"></div>
+    </div>
+    <div class="side-acct">
+      <div class="acct-head">
+        <span class="acct-label">账户总览</span>
+        <span class="acct-cash" id="acctCash" title="点击修改可用现金">¥0.81</span>
+      </div>
+      <div class="acct-total" id="acctTotal">--</div>
+      <div class="acct-day">
+        <span class="acct-day-label">今日</span>
+        <b id="acctDay">--</b>
+        <span class="acct-day-pct" id="acctDayPct"></span>
+      </div>
+      <div class="acct-rows">
+        <div class="acct-row"><span>持仓市值</span><b id="acctMv">--</b></div>
+        <div class="acct-row"><span>持仓仓位</span><b id="acctPos">--</b></div>
+        <div class="acct-row"><span>浮动盈亏</span><b id="acctPnl">--</b></div>
+        <div class="acct-row clickable" id="acctGapRow" title="点击修改目标总资产"><span id="acctGapLabel">距 20 万</span><b id="acctGap">--</b></div>
+      </div>
+      <div class="acct-bar"><i id="acctBar" style="width:0%"></i></div>
+      <div class="acct-tip"><span id="acctConc"></span><button type="button" class="acct-link" id="acctPosBtn">持仓明细</button></div>
+    </div>
+  </aside>
+  <section class="detail" id="detail"></section>
+</main>
+
+<!-- ==================== 大盘概览 ==================== -->
+<main class="market-view" id="marketView">
+  <div class="mk-head">
+    <div class="mk-title">
+      <h2>大盘概览</h2>
+      <p>沪深京主要指数 · 市场情绪 · 板块强弱 · 涨停复盘</p>
+    </div>
+    <div class="mk-head-right">
+      <div class="mk-chip"><i>涨跌比</i><b id="mkRatio">--</b></div>
+      <div class="mk-chip"><i>市场情绪</i><b id="mkMood">--</b></div>
+      <div class="mk-live"><span class="status-dot" id="mkDot"></span><span id="mkTime">--</span></div>
+    </div>
+  </div>
+  <div class="mk-cards" id="mkCards"></div>
+  <div class="mk-body">
+    <section class="mk-chart panel">
+      <div class="mk-chart-head">
+        <div class="mk-chart-title">
+          <h3 id="mkChartTitle">上证指数</h3>
+          <span id="mkChartCode">000001</span>
+          <span class="mk-tag">指数</span>
+        </div>
+        <div class="mk-chart-tools">
+          <div class="mk-chart-stats" id="mkChartStats"></div>
+          <span class="mk-quote" id="mkQuote">--</span>
+          <div class="mk-tabs" id="mkTabs">
+            <button type="button" data-mkmode="trend" class="active">分时</button>
+            <button type="button" data-mkmode="day">日K</button>
+          </div>
+        </div>
+      </div>
+      <div class="mk-canvas-wrap">
+        <canvas id="mkCanvas"></canvas>
+        <div class="chart-tip" id="mkTip"></div>
+      </div>
+    </section>
+    <aside class="mk-side">
+      <section class="panel mk-breadth">
+        <h3>市场温度 <span class="hint">沪深京 · 实时</span></h3>
+        <div class="mk-mood">
+          <div class="mk-mood-top">
+            <span>情绪指数</span>
+            <b id="mkMoodVal">--</b>
+            <em id="mkMoodLabel">--</em>
+          </div>
+          <div class="mk-mood-track"><i id="mkMoodBar" style="width:0%"></i></div>
+        </div>
+        <div class="mk-breadth-nums">
+          <div><b class="up" id="mkUp">--</b><span>上涨</span></div>
+          <div><b class="flat" id="mkFlat">--</b><span>平盘</span></div>
+          <div><b class="down" id="mkDown">--</b><span>下跌</span></div>
+        </div>
+        <div class="mk-breadth-bar"><i class="up" id="mkUpBar"></i><i class="flat" id="mkFlatBar"></i><i class="down" id="mkDownBar"></i></div>
+        <div class="mk-breadth-extra">
+          <div><span>两市成交</span><b id="mkTurnover">--</b></div>
+          <div><span>涨跌比</span><b id="mkRatio2">--</b></div>
+          <div><span>涨停 / 跌停</span><b><em class="up" id="mkLimitUp">--</em><em class="mk-sep">/</em><em class="down" id="mkLimitDown">--</em></b></div>
+        </div>
+      </section>
+      <section class="panel mk-dist">
+        <h3>涨跌分布 <span class="hint" id="mkDistTime">--</span></h3>
+        <div class="mk-dist-sum" id="mkDistSum">--</div>
+        <div class="mk-dist-list" id="mkDist"><div class="mk-empty">加载中…</div></div>
+      </section>
+    </aside>
+  </div>
+  <div class="mk-bottom">
+    <section class="panel mk-board">
+      <div class="mk-board-head">
+        <h3>行业板块 <span class="hint">龙头股同步</span></h3>
+        <div class="mk-mini-tabs" id="mkIndTabs"><button type="button" data-bd-dir="up" class="active">涨幅</button><button type="button" data-bd-dir="down">跌幅</button></div>
+      </div>
+      <div class="mk-board-list" id="mkIndList"><div class="mk-empty">加载中…</div></div>
+    </section>
+    <section class="panel mk-board">
+      <div class="mk-board-head">
+        <h3>概念板块 <span class="hint">题材热度</span></h3>
+        <div class="mk-mini-tabs" id="mkConTabs"><button type="button" data-bd-dir="up" class="active">涨幅</button><button type="button" data-bd-dir="down">跌幅</button></div>
+      </div>
+      <div class="mk-board-list" id="mkConList"><div class="mk-empty">加载中…</div></div>
+    </section>
+    <section class="panel mk-pool">
+      <div class="mk-board-head">
+        <h3>涨跌停池 <span class="hint" id="mkPoolHint">--</span></h3>
+        <div class="mk-mini-tabs" id="mkPoolTabs"><button type="button" data-pool="up" class="active">涨停</button><button type="button" data-pool="down">跌停</button></div>
+      </div>
+      <div class="mk-ladder" id="mkLadder"></div>
+      <div class="mk-pool-list" id="mkPoolList"><div class="mk-empty">加载中…</div></div>
+    </section>
+  </div>
+</main>
+
+<!-- ==================== 板块成分股抽屉 ==================== -->
+<div class="bd-modal" id="bdModal">
+  <div class="bd-box">
+    <div class="bd-head">
+      <div class="bd-title">
+        <b id="bdTitle">板块成分股</b>
+        <span id="bdMeta">--</span>
+      </div>
+      <button type="button" class="bd-close" id="bdClose" title="关闭">✕</button>
+    </div>
+    <div class="bd-tools">
+      <div class="mk-mini-tabs" id="bdTabs">
+        <button type="button" data-bd-sort="up" class="active">涨幅</button>
+        <button type="button" data-bd-sort="down">跌幅</button>
+      </div>
+      <input id="bdFilter" type="text" maxlength="12" placeholder="过滤名称 / 代码">
+      <span class="bd-count" id="bdCount">--</span>
+    </div>
+    <div class="bd-list" id="bdList"><div class="mk-empty">加载中…</div></div>
+    <div class="bd-foot">点击成分股加入自选并切换到该股 · 数据来源新浪财经</div>
+  </div>
+</div>
+
+<div class="watch-panel" id="watchPanel">
+  <div class="wp-head"><span>提醒中心</span><button id="wpClose">✕</button></div>
+  <div class="wp-row"><span>低频模式</span><button id="wpLow">关</button></div>
+  <div class="wp-row"><span>系统通知（页面在后台也能弹）</span><button id="wpNotify">授权</button></div>
+  <div class="wp-row"><span>关键位破位提醒</span><button id="wpKey">开</button></div>
+  <div class="wp-row"><span>主力资金转正/转负</span><button id="wpFund">开</button></div>
+  <div class="wp-row"><span>热度穿越 0.6 / 1.5</span><button id="wpHeat">开</button></div>
+  <div class="wp-row"><span>涨停 / 跌停触板</span><button id="wpLimit">开</button></div>
+  <div class="wp-row"><span>放量提醒（量比 ≥ 3）</span><button id="wpVol">关</button></div>
+  <div class="wp-title">关键位（自动计算 · 随行情更新）</div>
+  <div class="wp-list" id="wpLevels"></div>
+  <div class="wp-title">我的价位（到价自动提醒 · 可添加/删除）</div>
+  <div class="wp-list" id="wpCustom"></div>
+  <div class="wp-add">
+    <input id="wpPx" type="number" step="0.01" placeholder="价格" />
+    <input id="wpName" type="text" placeholder="备注" />
+    <button id="wpAdd">添加</button>
+  </div>
+  <div class="wp-title">今日提醒 <button type="button" class="wp-clear" id="wpClearHist">清空</button></div>
+  <div class="wp-list wp-hist" id="wpHist"><div class="wp-empty">暂无提醒</div></div>
+</div>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<div class="guba-modal" id="gubaModal">
+  <div class="gm-box">
+    <div class="gm-head">
+      <span class="gm-title" id="gubaTitle">股吧</span>
+      <span class="sp"></span>
+      <button id="gubaReload">刷新</button>
+      <button id="gubaClose">关闭</button>
+    </div>
+    <iframe id="gubaFrame" src="about:blank"></iframe>
+  </div>
+</div>
+
+<footer>
+  盯盘台 v1.0.0 · 行情：腾讯 / 新浪 / 东财公开接口 · 大盘与板块每 15-60 秒更新 · 仅供个人学习参考，不构成投资建议
+</footer>
+
+<!-- ==================== 登录 / 注册 ==================== -->
+<div class="login-screen" id="loginScreen">
+  <div class="login-grid">
+    <div class="login-hero">
+      <div class="lh-brand">
+        <div class="brand-logo big">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+            <path d="M3 17l5-6 4 4 6-8 3 4" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M16 7h5v5" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div><h1>盯盘台</h1><p>自选股实时行情终端</p></div>
+      </div>
+      <h2>专注你的<br><em>每一只自选股</em></h2>
+      <p class="lh-desc">实时行情、资金流向、技术信号与明日涨跌停，一屏掌握。账户数据只保存在本机，长期使用更安心。</p>
+      <ul class="lh-points">
+        <li>秒级行情与五档盘口</li>
+        <li>多周期技术信号与筹码分布</li>
+        <li>明日涨跌停与关键位提醒</li>
+        <li>自选、持仓、提醒按账号独立保存</li>
+      </ul>
+    </div>
+    <div class="login-card">
+      <div class="lg-tabs" id="lgTabs">
+        <button type="button" data-mode="login" class="active">登录</button>
+        <button type="button" data-mode="register">创建账户</button>
+      </div>
+      <h3 id="lgTitle">欢迎回来</h3>
+      <p class="lg-sub" id="lgSub">输入账号密码，进入你的盯盘台</p>
+      <form id="lgForm" autocomplete="on">
+        <div class="lg-field">
+          <label for="lgUser">账号</label>
+          <input id="lgUser" name="username" type="text" maxlength="20" autocomplete="username" placeholder="2-20 个字符">
+        </div>
+        <div class="lg-field">
+          <label for="lgPwd">密码</label>
+          <input id="lgPwd" name="password" type="password" maxlength="64" autocomplete="current-password" placeholder="至少 6 位">
+        </div>
+        <div class="lg-field" id="lgPwd2Wrap" style="display:none">
+          <label for="lgPwd2">确认密码</label>
+          <input id="lgPwd2" name="password2" type="password" maxlength="64" autocomplete="new-password" placeholder="再次输入密码">
+        </div>
+        <div class="lg-row">
+          <label class="lg-check"><input type="checkbox" id="lgRemember" checked><span>记住登录状态</span></label>
+          <span class="lg-count" id="lgUserCount"></span>
+        </div>
+        <div class="lg-err" id="lgErr"></div>
+        <button type="submit" class="lg-submit" id="lgSubmit">登 录</button>
+      </form>
+      <p class="lg-foot">账号与数据仅保存在本机浏览器，不会上传服务器。</p>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== 修改密码 ==================== -->
+<div class="dp-modal" id="pwdModal">
+  <div class="dp-box">
+    <div class="dp-head"><b>修改密码</b><button type="button" id="pwdClose">✕</button></div>
+    <div class="lg-field"><label for="pwdOld">当前密码</label><input id="pwdOld" type="password" maxlength="64" autocomplete="current-password"></div>
+    <div class="lg-field"><label for="pwdNew">新密码</label><input id="pwdNew" type="password" maxlength="64" autocomplete="new-password" placeholder="至少 6 位"></div>
+    <div class="lg-field"><label for="pwdNew2">确认新密码</label><input id="pwdNew2" type="password" maxlength="64" autocomplete="new-password"></div>
+    <div class="lg-err" id="pwdErr"></div>
+    <div class="dp-actions">
+      <button type="button" id="pwdCancel">取消</button>
+      <button type="button" class="primary" id="pwdSave">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== 诊断信息 ==================== -->
+<div class="dp-modal" id="diagModal">
+  <div class="dp-box diag-box">
+    <div class="dp-head"><b>诊断信息</b><button type="button" id="diagClose">✕</button></div>
+    <div class="diag-grid" id="diagGrid"></div>
+    <div class="diag-sub">最近错误 <span id="diagErrCount">0</span></div>
+    <div class="diag-errors" id="diagErrors"></div>
+    <div class="dp-actions">
+      <button type="button" id="diagClear">清空错误</button>
+      <button type="button" id="diagCopy">复制诊断</button>
+      <button type="button" class="primary" id="diagReload">重新加载</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== 持仓明细 ==================== -->
+<div class="dp-modal" id="posModal">
+  <div class="dp-box wide">
+    <div class="dp-head"><b>持仓明细</b><button type="button" id="posClose">✕</button></div>
+    <div class="pos-summary" id="posSummary"></div>
+    <div class="pos-table" id="posTable"></div>
+    <div class="pos-foot">点击某一行切换到该股 · 每行右侧可修改数量与成本</div>
+  </div>
+</div>
+
+<script>/*__BUILD_ACCOUNT__*/</script>
+
+<script>/*__BUILD_APP__*/</script>
+</body>
+</html>

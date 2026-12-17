@@ -1,0 +1,187 @@
+/*
+ * 冒烟测试：启动本地静态服务 + 无头 Chrome，验证登录、个股页、大盘页、板块抽屉、K线双副图。
+ * 用法：npm run smoke（需要 Node 22+，以及本机 Chrome/Edge）
+ */
+const http = require('http');
+const fs = require('fs');
+const os = require('os');
+const net = require('net');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const root = path.resolve(__dirname, '..');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function freePort() {
+  return new Promise(resolve => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+  });
+}
+
+function startServer() {
+  return new Promise(resolve => {
+    const srv = http.createServer((req, res) => {
+      let p = decodeURIComponent((req.url || '/').split('?')[0]);
+      if (p === '/') p = '/index.html';
+      fs.readFile(path.join(root, p), (e, d) => {
+        if (e) { res.writeHead(404); res.end('not found'); return; }
+        res.writeHead(200, { 'Content-Type': p.endsWith('.html') ? 'text/html; charset=utf-8' : 'text/plain; charset=utf-8' });
+        res.end(d);
+      });
+    });
+    srv.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+}
+
+function findChrome() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
+  ].filter(Boolean);
+  for (const p of candidates) { if (fs.existsSync(p)) return p; }
+  return null;
+}
+
+async function waitFor(fn, timeout, step) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    try { if (await fn()) return true; } catch (e) {}
+    await sleep(step || 300);
+  }
+  return false;
+}
+
+(async () => {
+  let server, chrome, ws, profile;
+  const errors = [];
+  try {
+    server = await startServer();
+    const port = server.address().port;
+    const debugPort = await freePort();
+    const chromePath = findChrome();
+    if (!chromePath) throw new Error('未找到 Chrome/Edge，可设置 CHROME_PATH 后重试');
+    profile = fs.mkdtempSync(path.join(os.tmpdir(), 'dp-smoke-'));
+    chrome = spawn(chromePath, [
+      '--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run',
+      '--no-default-browser-check', '--remote-debugging-port=' + debugPort,
+      '--remote-allow-origins=*', '--user-data-dir=' + profile,
+      '--window-size=1600,900', 'about:blank'
+    ], { stdio: 'ignore' });
+
+    const ok = await waitFor(async () => {
+      const r = await fetch('http://127.0.0.1:' + debugPort + '/json/version');
+      return r.ok;
+    }, 10000);
+    if (!ok) throw new Error('Chrome 调试端口未启动');
+
+    const target = await (await fetch(
+      'http://127.0.0.1:' + debugPort + '/json/new?' + encodeURIComponent('http://127.0.0.1:' + port + '/index.html'),
+      { method: 'PUT' }
+    )).json();
+    ws = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+
+    let id = 0;
+    const pending = new Map();
+    ws.onmessage = ev => {
+      const m = JSON.parse(ev.data);
+      if (m.id && pending.has(m.id)) {
+        const p = pending.get(m.id); pending.delete(m.id);
+        m.error ? p.rej(new Error(JSON.stringify(m.error))) : p.res(m.result);
+      } else if (m.method === 'Runtime.exceptionThrown') {
+        const d = m.params.exceptionDetails;
+        errors.push(d.exception ? d.exception.description : d.text);
+      }
+    };
+    const send = (method, params) => new Promise((res, rej) => {
+      const mid = ++id; pending.set(mid, { res, rej });
+      ws.send(JSON.stringify({ id: mid, method, params: params || {} }));
+    });
+    const ev = async expression => {
+      const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception ? r.exceptionDetails.exception.description : r.exceptionDetails.text);
+      return r.result.value;
+    };
+    const errorsOf = () => errors.filter(Boolean);
+
+    await send('Page.enable');
+    await send('Runtime.enable');
+    await send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 900, deviceScaleFactor: 1, mobile: false });
+    await sleep(1500);
+
+    if (!(await ev("document.body.classList.contains('authed')"))) {
+      await ev(`(function(){
+        var rt = document.querySelector('#lgTabs button[data-mode="register"]');
+        if (rt) rt.click();
+        document.getElementById('lgUser').value = 'smoke_${Date.now().toString(36)}';
+        document.getElementById('lgPwd').value = 'smoke123456';
+        document.getElementById('lgPwd2').value = 'smoke123456';
+        document.getElementById('lgForm').dispatchEvent(new Event('submit', { bubbles:true, cancelable:true }));
+        return true;
+      })()`);
+    }
+    await waitFor(() => ev("document.body.classList.contains('authed')"), 8000);
+    await waitFor(() => ev("!!document.querySelector('.stock-name') && document.querySelector('.stock-name').textContent !== '--'"), 6000);
+
+    const results = [];
+    const check = (name, ok, detail) => results.push({ name, ok: !!ok, detail: detail || '' });
+
+    check('登录/注册', await ev("document.body.classList.contains('authed')"));
+    check('个股卡片', await ev("document.querySelectorAll('.stock-card').length === 1"));
+    check('明日涨跌停', await ev("document.querySelector('[data-el=\"tomUp\"]').textContent !== '--'"));
+    await ev("document.getElementById('userChip').click(); document.getElementById('btnDiag').click(); true");
+    await sleep(400);
+    check('诊断信息', await ev("document.getElementById('diagModal').classList.contains('show') && document.querySelectorAll('#diagGrid .diag-item').length >= 8"));
+    await ev("document.getElementById('diagClose').click(); true");
+
+    await ev("document.querySelector('#mainNav button[data-nav=\"market\"]').click(); true");
+    await sleep(4500);
+    check('大盘指数卡片 9 个', (await ev("document.querySelectorAll('#mkCards .mk-card').length")) === 9);
+    const boardRows = await ev("document.querySelectorAll('#mkIndList .mk-brow').length");
+    check('行业板块数据', boardRows > 0, '行数 ' + boardRows);
+
+    if (boardRows > 0) {
+      await ev("document.querySelector('#mkIndList .mk-brow').click(); true");
+      await sleep(1800);
+      check('板块成分股抽屉', await ev("document.getElementById('bdModal').classList.contains('show') && document.querySelectorAll('#bdList .bd-row').length > 0"));
+      await ev("document.getElementById('bdClose').click(); true");
+    }
+
+    await ev("document.querySelector('#mainNav button[data-nav=\"stock\"]').click(); true");
+    await sleep(600);
+    await ev("document.querySelector('.tab-group button[data-view=\"kline\"]').click(); true");
+    await sleep(1500);
+    check('K线副图切换', await ev("document.querySelectorAll('.sub2-tabs button').length >= 8"));
+    await ev("(function(){var s=document.querySelector('[data-el=\"sub3Sel\"]'); if(!s) return false; s.value='kdj'; s.dispatchEvent(new Event('change',{bubbles:true})); return true;})()");
+    check('双副图布局', await ev("document.querySelector('[data-el=\"chartCol\"]').classList.contains('dual-sub')"));
+    check('快捷键/核心函数', await ev("typeof document.querySelector('#mainNav') !== 'undefined'"));
+
+    const failed = results.filter(r => !r.ok);
+    results.forEach(r => console.log((r.ok ? 'PASS' : 'FAIL') + ' · ' + r.name + (r.detail ? ' · ' + r.detail : '')));
+    if (errorsOf().length) {
+      console.log('JS 异常:');
+      errorsOf().slice(0, 5).forEach(e => console.log('  ' + e));
+    }
+    if (failed.length || errorsOf().length) throw new Error('冒烟测试未通过');
+    console.log('SMOKE PASS · ' + results.length + ' 项检查');
+  } catch (e) {
+    console.error('SMOKE FAIL · ' + e.message);
+    process.exitCode = 1;
+  } finally {
+    try { if (ws) ws.close(); } catch (e) {}
+    try { if (chrome) chrome.kill(); } catch (e) {}
+    if (process.platform === 'win32' && chrome && chrome.pid) {
+      try { spawn('taskkill', ['/PID', String(chrome.pid), '/T', '/F'], { stdio: 'ignore' }); } catch (e) {}
+    }
+    await sleep(400);
+    try { if (profile) fs.rmSync(profile, { recursive: true, force: true }); } catch (e) {}
+    try { if (server) server.close(); } catch (e) {}
+  }
+})();

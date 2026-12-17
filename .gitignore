@@ -1,0 +1,16 @@
+node_modules/
+.screenshots/
+tmp/
+*.log
+
+# 本地数据备份（含账户/自选/持仓，禁止入库）
+dingpantai-backup-*.json
+*.backup.json
+.env
+.env.*
+
+# 系统与编辑器缓存
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
