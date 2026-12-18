@@ -159,6 +159,7 @@ var tickFast = guarded('fast', function(){
     });
     var st = activeSt();
     ensureAuctionBackfill(st);   /* 当日无竞价快照时用逐笔回填一次 */
+    ensureMargin(st);            /* 两融 T-1 数据：每标每天取一次 */
     checkFundFlip(st);
     checkHeatCross(st);
     if(watchPanelOpen) renderWatchLevels();

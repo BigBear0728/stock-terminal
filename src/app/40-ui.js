@@ -23,6 +23,15 @@ function buildCard(st){
     ['营业总收入','revenue'], ['营收同比','revenueYoy'], ['毛利率','grossMargin'], ['净利率','netMargin'],
     ['资产负债率','debtRatio'], ['总市值','mktCap'], ['流通市值','floatCap']
   ];
+  var indKeysMargin = [
+    ['融资余额','mRzye'], ['融资买入','mRzmre'], ['融资净买入','mRzjme'], ['融券余额','mRqye'],
+    ['融券余量','mRqyl'], ['两融余额','mRzrqye'], ['融资余额占流通市值','mRzyezb'], ['融资余额环比','mFinGr'],
+    ['5日融资买入','mRzmre5d'], ['5日融资净买','mRzjme5d'], ['10日融资净买','mRzjme10d'], ['数据日期','mDate']
+  ];
+  var indKeysEtf = [
+    ['IOPV 实时估值','eIopv'], ['溢价率','ePrem'], ['最新净值 (T-1)','eNav'],
+    ['基金份额','eShare'], ['基金规模','eScale'], ['期现状态','eArb']
+  ];
   function gridHTML(keys){
     return keys.map(function(it){
       return '<div class="ind-item"><div class="k">' + it[0] + '</div><div class="v" data-ind="' + it[1] + '">--</div></div>';
@@ -125,12 +134,14 @@ function buildCard(st){
         '<div class="panel"><h3><span>五档盘口</span><span class="hint" data-el="bidTime"></span></h3>' +
           '<div class="bid-state" data-el="bidState"></div><div class="bids" data-el="bids"></div></div>' +
         '<div class="panel"><h3><span>盘口数据</span>' +
-          '<div class="ind-tabs" data-el="indTabs"><button class="active" data-ind-tab="quote">行情</button><button data-ind-tab="fund">资金</button><button data-ind-tab="fin">基本面</button></div>' +
+          '<div class="ind-tabs" data-el="indTabs"><button class="active" data-ind-tab="quote">行情</button><button data-ind-tab="fund">资金</button><button data-ind-tab="fin">基本面</button><button data-ind-tab="margin">两融</button><button data-ind-tab="etf" data-el="indTabEtf" style="display:none">ETF</button></div>' +
         '</h3>' +
           '<div class="ind-wrap">' +
             '<div class="ind-grid" data-el="indGridQuote">' + gridHTML(indKeysQuote) + '</div>' +
             '<div class="ind-grid" data-el="indGridFund" style="display:none">' + gridHTML(indKeysFund) + '</div>' +
             '<div class="ind-grid" data-el="indGridFin" style="display:none">' + gridHTML(indKeysFin) + '</div>' +
+            '<div class="ind-grid" data-el="indGridMargin" style="display:none">' + gridHTML(indKeysMargin) + '</div>' +
+            '<div class="ind-grid" data-el="indGridEtf" style="display:none">' + gridHTML(indKeysEtf) + '</div>' +
           '</div></div>' +
         '<div class="detail-panel panel">' +
           '<div class="detail-head">' +
@@ -165,7 +176,7 @@ function buildCard(st){
   /* 缓存元素引用 */
   var els = {};
   el.querySelectorAll('[data-el]').forEach(function(n){ els[n.getAttribute('data-el')] = n; });
-  [indKeysQuote, indKeysFund, indKeysFin].forEach(function(list){
+  [indKeysQuote, indKeysFund, indKeysFin, indKeysMargin, indKeysEtf].forEach(function(list){
     list.forEach(function(it){
       var n = el.querySelector('[data-ind="' + it[1] + '"]');
       if(n) els['ind_' + it[1]] = n;
@@ -306,15 +317,16 @@ function buildCard(st){
     markDirty('charts:' + activeCode);
   });
 
-  /* 指标组切换（行情 / 资金 / 基本面） */
+  /* 指标组切换（行情 / 资金 / 基本面 / 两融 / ETF） */
   els.indTabs.addEventListener('click', function(ev){
     var btn = ev.target.closest('button');
     if(!btn) return;
     var tab = btn.getAttribute('data-ind-tab');
     els.indTabs.querySelectorAll('button').forEach(function(b){ b.classList.toggle('active', b === btn); });
-    els.indGridQuote.style.display = tab === 'quote' ? '' : 'none';
-    els.indGridFund.style.display = tab === 'fund' ? '' : 'none';
-    els.indGridFin.style.display = tab === 'fin' ? '' : 'none';
+    var grids = { quote:els.indGridQuote, fund:els.indGridFund, fin:els.indGridFin, margin:els.indGridMargin, etf:els.indGridEtf };
+    Object.keys(grids).forEach(function(k){
+      if(grids[k]) grids[k].style.display = k === tab ? '' : 'none';
+    });
   });
 
   /* 成交明细 / 提醒记录 / 资讯 面板切换 */
@@ -439,6 +451,16 @@ function refreshCard(){
   renderSideActive();
   renderKlBar();
   renderChipToggle();
+  /* ETF 页签只对 ETF / LOF 显示；从 ETF 切回股票时退回行情页签 */
+  var etfBtn = cardEls && cardEls.indTabEtf;
+  if(etfBtn){
+    var isEtf = isEtfCode(activeCode);
+    etfBtn.style.display = isEtf ? '' : 'none';
+    if(!isEtf && etfBtn.classList.contains('active')){
+      var qb = cardEls.indTabs.querySelector('[data-ind-tab="quote"]');
+      if(qb) qb.click();
+    }
+  }
   /* 立即拉取该股票详情数据（分时/明细/资金流/财务/K线） */
   tickTrends(); tickDetails(); tickFFlow(); tickFund();
   ensureStockBoards(st);
@@ -1177,6 +1199,38 @@ function updateIndicators(st){
   set('debtRatio', fd.debtRatio != null ? fmt(fd.debtRatio) + '%' : '--');
   set('mktCap', fmtMoney(num(q.f116)) + '元');
   set('floatCap', fmtMoney(num(q.f117)) + '元');
+  /* —— 两融组（交易所 T-1 数据） —— */
+  var mg = st.margin;
+  if(mg){
+    var mv = function(v){ return (v === null || v === undefined) ? '--' : fmtMoney(v) + '元'; };
+    var sv = function(v){ return (v === null || v === undefined) ? '--' : (v > 0 ? '+' : (v < 0 ? '-' : '')) + fmtMoney(Math.abs(v)) + '元'; };
+    set('mRzye', mv(mg.RZYE));
+    set('mRzmre', mv(mg.RZMRE));
+    set('mRzjme', sv(mg.RZJME), mg.RZJME == null ? '' : clsOf(mg.RZJME, 0));
+    set('mRqye', mv(mg.RQYE));
+    set('mRqyl', mg.RQYL == null ? '--' : (mg.RQYL >= 1e8 ? (mg.RQYL / 1e8).toFixed(2) + '亿股' : (mg.RQYL / 1e4).toFixed(2) + '万股'));
+    set('mRzrqye', mv(mg.RZRQYE));
+    set('mRzyezb', mg.RZYEZB == null ? '--' : mg.RZYEZB.toFixed(2) + '%');
+    set('mFinGr', mg.FIN_BALANCE_GR == null ? '--' : fmtPct(mg.FIN_BALANCE_GR), mg.FIN_BALANCE_GR == null ? '' : clsOf(mg.FIN_BALANCE_GR, 0));
+    set('mRzmre5d', mv(mg.RZMRE5D));
+    set('mRzjme5d', sv(mg.RZJME5D), mg.RZJME5D == null ? '' : clsOf(mg.RZJME5D, 0));
+    set('mRzjme10d', sv(mg.RZJME10D), mg.RZJME10D == null ? '' : clsOf(mg.RZJME10D, 0));
+    set('mDate', (mg.DATE || '').slice(0, 10) || '--');
+  } else {
+    ['mRzye','mRzmre','mRzjme','mRqye','mRqyl','mRzrqye','mRzyezb','mFinGr','mRzmre5d','mRzjme5d','mRzjme10d'].forEach(function(k){ set(k, '--'); });
+    set('mDate', st.marginDay ? '无两融数据' : '加载中…');
+  }
+  /* —— ETF 组（ETF / LOF 行情自带 _etf） —— */
+  var et = q._etf;
+  if(et){
+    var prem = et.prem != null ? et.prem : ((et.iopv && cur) ? (cur - et.iopv) / et.iopv * 100 : null);
+    set('eIopv', et.iopv ? fmt(et.iopv, 3) : '--');
+    set('ePrem', prem == null ? '--' : fmtPct(prem), prem == null ? '' : clsOf(prem, 0));
+    set('eNav', et.nav ? fmt(et.nav, 4) : '--');
+    set('eShare', et.share ? (et.share / 1e8).toFixed(2) + '亿份' : '--');
+    set('eScale', et.scale ? et.scale.toFixed(2) + '亿元' : '--');
+    set('eArb', prem == null ? '--' : (prem > 0.1 ? '溢价 · 可申购套利' : (prem < -0.1 ? '折价 · 可赎回套利' : '贴近净值')));
+  }
   /* 时间 */
   if(e.ind_time) setText(e.ind_time, clockStr());
   /* 明日涨跌停 */
