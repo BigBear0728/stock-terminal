@@ -111,6 +111,17 @@ function buildCard(st){
         '</div>' +
       '</div>' +
       '<div class="data-col">' +
+        '<div class="panel auction-panel"><h3><span>集合竞价</span><span class="hint" data-el="aucHint">--</span></h3>' +
+          '<div class="auc-grid">' +
+            '<div class="auc-cell"><i>竞价价</i><b data-el="aucPrice">--</b></div>' +
+            '<div class="auc-cell"><i>竞价涨幅</i><b data-el="aucPct">--</b></div>' +
+            '<div class="auc-cell"><i>竞价换手</i><b data-el="aucTurn">--</b></div>' +
+            '<div class="auc-cell"><i>竞价量</i><b data-el="aucVol">--</b></div>' +
+            '<div class="auc-cell"><i>竞价额</i><b data-el="aucAmt">--</b></div>' +
+            '<div class="auc-cell"><i>较昨日竞价额</i><b data-el="aucVs">--</b></div>' +
+          '</div>' +
+          '<div class="auc-note" data-el="aucNote">09:15-09:30 采集 · 盘后为当日快照</div>' +
+        '</div>' +
         '<div class="panel"><h3><span>五档盘口</span><span class="hint" data-el="bidTime"></span></h3>' +
           '<div class="bid-state" data-el="bidState"></div><div class="bids" data-el="bids"></div></div>' +
         '<div class="panel"><h3><span>盘口数据</span>' +
@@ -973,7 +984,46 @@ function updateLimitStrip(st){
   if(L.byRule) note += ' · 按板块规则估算';
   setText(e.lsNote, note);
 }
+/* ==================== 集合竞价面板 ====================
+   优先用当日快照（09:15-09:30 采集或逐笔回填）；未采集时只给开盘价与竞价涨幅。 */
+function updateAuction(st){
+  var e = cardEls;
+  if(!e || !e.aucPrice) return;
+  var q = st.quote;
+  var rec = auctionOfToday(st.cfg.code);
+  var pre = (rec && rec.pre) ? rec.pre : (q ? num(q.f60) : null);
+  var px = rec ? rec.p : (q ? num(q.f46) : null);
+  var pct = (px && pre) ? (px - pre) / pre * 100 : null;
+  var vol = rec ? rec.vol : null, amt = rec ? rec.amt : null;
+  var turn = null;
+  if(vol && q){
+    var fcap = num(q.f117), cur = num(q.f43);
+    var shares = (fcap && cur) ? fcap / cur : null;      /* 流通股本(股) */
+    if(shares) turn = vol * 100 / shares * 100;
+  }
+  var prev = auctionOfPrev(st.cfg.code);
+  var vs = (amt && prev && prev.rec.amt) ? (amt / prev.rec.amt - 1) * 100 : null;
+  function put(el, txt, cls){ if(!el) return; setText(el, txt); setCls(el, cls || ''); }
+  put(e.aucPrice, px ? fmt(px) : '--', (px && pre) ? clsOf(px, pre) : '');
+  put(e.aucPct, pct === null ? '--' : fmtPct(pct), pct === null ? '' : clsOf(pct, 0));
+  put(e.aucTurn, turn === null ? '--' : (turn < 0.01 ? turn.toFixed(3) : turn.toFixed(2)) + '%', '');
+  put(e.aucVol, vol ? fmtVol(vol) : '--', '');
+  put(e.aucAmt, amt ? fmtMoney(amt) + '元' : '--', '');
+  put(e.aucVs, vs === null ? '--' : fmtPct(vs), vs === null ? '' : clsOf(vs, 0));
+  if(auctionRunning()){
+    setText(e.aucHint, '竞价中');
+    setText(e.aucNote, '每 3 秒刷新 · 09:25 后为最终撮合结果');
+  } else if(rec){
+    setText(e.aucHint, '已采集');
+    setText(e.aucNote, (rec.src === 'tick' ? '逐笔回补 ' : '快照 ') + (rec.t || '') +
+      (prev ? ' · 对比 ' + prev.day.slice(5) : ''));
+  } else {
+    setText(e.aucHint, '未采集');
+    setText(e.aucNote, '开盘前 09:15-09:30 打开页面即可采集当日竞价');
+  }
+}
 function updateIndicators(st){
+  updateAuction(st);
   var q = st.quote, e = cardEls;
   if(!q) return;
   var pre = num(q.f60);

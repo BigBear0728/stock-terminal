@@ -3,7 +3,7 @@ var BACKUP_KEYS = [
   'dp_watchlist_v1', 'dp_holdings_v1', 'dp_cash_v1', 'dp_target_v1',
   'dp_alert_hist_v1', 'dp_alert_cfg_v1', 'dp_alert_stock_v1',
   'dp_watch_cfg_v1', 'dp_klt_cfg_v1', 'dp_sub2_v1', 'dp_sub3_v1',
-  'dp_mk_sel_v2', 'dp_mk_dirs_v1', 'dp_heat_win', 'dp_active_v1'
+  'dp_mk_sel_v2', 'dp_mk_dirs_v1', 'dp_heat_win', 'dp_active_v1', 'dp_auction_v1'
 ];
 function exportBackup(){
   var data = {};
@@ -1076,6 +1076,103 @@ function parseDetails(d){
     out.push({ t:a[0], price:num(a[1]), vol:num(a[2]), dir:num(a[4]) });
   }
   return out.reverse(); /* 最新在前 */
+}
+
+/* ==================== 集合竞价 ====================
+   竞价量 / 额只在 09:15-09:30 有效：9:30 之后成交量会被连续竞价不断累加。
+   取数两条路：
+   ① 竞价窗口内随行情落盘快照，09:25 后最后一次快照即最终撮合结果；
+   ② 盘后打开页面时，用东财逐笔里 09:25 的最终撮合行回填（逐笔被截断则跳过）。
+   按自然日保留最近 12 天，用于“较昨日竞价额”对比。 */
+var AUCTION_KEY = 'dp_auction_v1';
+var AUCTION_KEEP = 12;
+var auctionStore = (function(){
+  try{
+    var o = JSON.parse(localStorage.getItem(AUCTION_KEY));
+    if(o && typeof o === 'object') return o;
+  }catch(e){}
+  return {};
+})();
+function auctionSave(){
+  var days = Object.keys(auctionStore).sort();
+  while(days.length > AUCTION_KEEP) delete auctionStore[days.shift()];
+  try{ localStorage.setItem(AUCTION_KEY, JSON.stringify(auctionStore)); }catch(e){}
+}
+/* 09:15-09:30 为集合竞价窗口（含 09:25-09:30 的静默期） */
+function auctionRunning(){
+  var d = new Date(), w = d.getDay();
+  if(w === 0 || w === 6) return false;
+  var m = d.getHours() * 60 + d.getMinutes();
+  return m >= 555 && m < 570;
+}
+function auctionOfToday(code){
+  var book = auctionStore[todayStr()];
+  return (book && book[code]) ? book[code] : null;
+}
+function auctionOfPrev(code){
+  var today = todayStr(), days = Object.keys(auctionStore).sort();
+  for(var i = days.length - 1; i >= 0; i--){
+    if(days[i] >= today) continue;
+    var r = auctionStore[days[i]][code];
+    if(r && r.amt) return { day:days[i], rec:r };
+  }
+  return null;
+}
+function auctionPut(code, rec){
+  var day = todayStr();
+  if(!auctionStore[day]) auctionStore[day] = {};
+  auctionStore[day][code] = rec;
+  auctionSave();
+}
+/* 窗口内快照：现价为虚拟匹配价（09:25 前）或开盘价（09:25 后），成交量即已匹配量 */
+function captureAuction(st){
+  if(!auctionRunning() || !st || !st.quote) return;
+  var q = st.quote;
+  var px = num(q.f46) || num(q.f43);
+  var vol = num(q.f47);
+  if(!px || !vol) return;
+  auctionPut(st.cfg.code, {
+    p:px, pre:num(q.f60), vol:vol, amt:num(q.f48) || px * vol * 100,
+    t:clockStr(new Date()), src:'live'
+  });
+}
+/* 逐笔回填：09:25 最终撮合行的成交量即竞价总量，之前各行是虚拟撮合快照 */
+function parseAuctionTicks(d){
+  var rows = (d && d.data && d.data.details) || [];
+  if(!rows.length) return null;
+  var best = null;
+  for(var i = 0; i < rows.length; i++){
+    var a = rows[i].split(',');
+    if(a.length < 3) continue;
+    if(a[0] > '09:25:59') break;          /* 之后已进入连续竞价 */
+    best = { t:a[0], p:num(a[1]), vol:num(a[2]) };
+  }
+  if(!best || !best.p || !best.vol) return null;
+  return { p:best.p, vol:best.vol, amt:best.p * best.vol * 100, t:best.t, src:'tick' };
+}
+function fetchAuctionTicks(secid){
+  var url = 'https://push2.eastmoney.com/api/qt/stock/details/get?ut=' + EM_UT + '&secid=' + secid
+    + '&fields1=f1,f2,f3,f4&fields2=f51,f52,f53,f54,f55&pos=-1500';
+  return jsonp(url);
+}
+/* 当日没有快照时回填一次；失败按 5 分钟退避、最多试 3 次，避免接口限流时反复请求 */
+function ensureAuctionBackfill(st){
+  if(!st || auctionRunning() || auctionOfToday(st.cfg.code)) return;
+  var day = todayStr(), now = Date.now();
+  if(st.auctionDay !== day){
+    st.auctionDay = day; st.auctionTryCount = 0; st.auctionTriedAt = 0;
+  }
+  if(st.auctionTryCount >= 3) return;
+  if(st.auctionTriedAt && now - st.auctionTriedAt < 300000) return;
+  st.auctionTryCount++;
+  st.auctionTriedAt = now;
+  fetchAuctionTicks(st.cfg.secid).then(function(d){
+    var rec = parseAuctionTicks(d);
+    if(!rec || auctionOfToday(st.cfg.code)) return;
+    rec.pre = st.quote ? num(st.quote.f60) : null;
+    auctionPut(st.cfg.code, rec);
+    markDirty('ind:' + st.cfg.code);
+  }).catch(function(){});
 }
 function parseFFlow(d){
   var rows = d.klines || [];

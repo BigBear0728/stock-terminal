@@ -120,6 +120,7 @@ var tickFast = guarded('fast', function(){
           var st = state.stocks[cfg.code];
           st.quote = q;
           if(q._bid) st.bid = q._bid;   /* 五档与行情同源，一次到位 */
+          captureAuction(st);           /* 09:15-09:30 落盘竞价快照 */
           quoteOk = true;
         }
       });
@@ -157,6 +158,7 @@ var tickFast = guarded('fast', function(){
       if(s0){ checkKeyLevels(s0); checkLimitAlert(s0); checkVolAlert(s0); }
     });
     var st = activeSt();
+    ensureAuctionBackfill(st);   /* 当日无竞价快照时用逐笔回填一次 */
     checkFundFlip(st);
     checkHeatCross(st);
     if(watchPanelOpen) renderWatchLevels();

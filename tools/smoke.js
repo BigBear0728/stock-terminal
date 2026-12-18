@@ -136,6 +136,22 @@ async function waitFor(fn, timeout, step) {
     check('登录/注册', await ev("document.body.classList.contains('authed')"));
     check('个股卡片', await ev("document.querySelectorAll('.stock-card').length === 1"));
     check('明日涨跌停', await ev("document.querySelector('[data-el=\"tomUp\"]').textContent !== '--'"));
+    check('集合竞价面板', await ev("document.querySelectorAll('.auction-panel .auc-cell').length === 6"));
+    /* 注入一条当日竞价快照，验证面板取数与格式化（不依赖竞价时段） */
+    await ev(`(function(){
+      var pre = (window.DP_AUTH && window.DP_AUTH.prefix) || '';
+      var codeEl = document.querySelector('[data-el="stockCode"]');
+      var code = codeEl ? codeEl.textContent.trim() : '';
+      var d = new Date();
+      var day = d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+      var book = {}; book[day] = {};
+      book[day][code] = { p:10.5, pre:10, vol:1234, amt:1295700, t:'09:25:02', src:'tick' };
+      localStorage.setItem(pre + 'dp_auction_v1', JSON.stringify(book));
+      return code;
+    })()`);
+    await ev("location.reload(); true");
+    await waitFor(() => ev("(document.querySelector('[data-el=\"aucVol\"]')||{}).textContent === '1234手'"), 8000);
+    check('竞价快照渲染', await ev("(document.querySelector('[data-el=\"aucVol\"]')||{}).textContent === '1234手'"));
     await ev("document.getElementById('userChip').click(); document.getElementById('btnDiag').click(); true");
     await sleep(400);
     check('诊断信息', await ev("document.getElementById('diagModal').classList.contains('show') && document.querySelectorAll('#diagGrid .diag-item').length >= 8"));

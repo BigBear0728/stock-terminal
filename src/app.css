@@ -365,7 +365,7 @@ footer{
 .chart-tip b{font-weight:700}
 
 /* ============ 右数据栏：五档 / 指标 / 明细 ============ */
-.data-col{display:grid;grid-template-rows:auto auto minmax(0,1fr);gap:8px;min-width:0;min-height:0}
+.data-col{display:grid;grid-template-rows:auto auto auto minmax(0,1fr);gap:8px;min-width:0;min-height:0}
 .panel{border:1px solid var(--border2);border-radius:10px;background:#fff;overflow:hidden;display:flex;flex-direction:column}
 .panel h3{
   font-size:11.5px;font-weight:700;color:var(--text2);letter-spacing:.2px;
@@ -402,6 +402,12 @@ footer{
 .ind-item{display:flex;align-items:baseline;justify-content:space-between;gap:6px;height:23px;padding:0 1px;white-space:nowrap}
 .ind-item .k{font-size:11px;color:var(--text3)}
 .ind-item .v{font-size:12.5px;font-weight:600;text-align:right}
+/* ============ 集合竞价 ============ */
+.auc-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px 12px;padding:6px 10px 2px}
+.auc-cell{display:flex;flex-direction:column;gap:1px;min-width:0}
+.auc-cell i{font-size:10px;font-style:normal;color:var(--text3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.auc-cell b{font-size:12.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:color .35s}
+.auc-note{padding:2px 10px 7px;font-size:10px;color:var(--text3);line-height:1.4}
 /* ============ 明细 ============ */
 .detail-panel{margin:0}
 .detail-head{
