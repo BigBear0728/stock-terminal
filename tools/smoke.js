@@ -179,6 +179,18 @@ async function waitFor(fn, timeout, step) {
     check('双副图布局', await ev("document.querySelector('[data-el=\"chartCol\"]').classList.contains('dual-sub')"));
     check('快捷键/核心函数', await ev("typeof document.querySelector('#mainNav') !== 'undefined'"));
 
+    /* 两融 / ETF：切换标的验证数据页 */
+    check('两融面板', await ev("!!document.querySelector('[data-ind-tab=\"margin\"]')"));
+    await ev("(function(){ var n = document.querySelector('.wl-item[data-code=\"510300\"]'); if(n) n.click(); return !!n; })()");
+    await sleep(2500);
+    const etfTab = await ev("(function(){ var b = document.querySelector('[data-ind-tab=\"etf\"]'); return !!b && b.style.display !== 'none'; })()");
+    check('ETF 数据页', etfTab);
+    if (etfTab) {
+      await ev("document.querySelector('[data-ind-tab=\"etf\"]').click(); true");
+      await waitFor(() => ev("(document.querySelector('[data-ind=\"eIopv\"]')||{}).textContent !== '--'"), 6000);
+      check('ETF IOPV 数值', (await ev("(document.querySelector('[data-ind=\"eIopv\"]')||{}).textContent")) !== '--');
+    }
+
     const failed = results.filter(r => !r.ok);
     results.forEach(r => console.log((r.ok ? 'PASS' : 'FAIL') + ' · ' + r.name + (r.detail ? ' · ' + r.detail : '')));
     if (errorsOf().length) {

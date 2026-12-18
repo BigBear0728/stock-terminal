@@ -44,6 +44,10 @@ function marketName(code){
   if(code.indexOf('5') === 0) return '沪市ETF';
   return codePrefix(code) === 'sh' ? '沪市主板' : '深市主板';
 }
+/* ETF / LOF：沪市 5 开头，深市 15x / 16x / 18x */
+function isEtfCode(code){
+  return /^5\d{5}$/.test(code) || /^1[568]\d{4}$/.test(code);
+}
 function normStock(s){
   var pre = codePrefix(s.code);
   return { code:s.code, name:s.name, market:s.market || marketName(s.code),

@@ -961,7 +961,7 @@ body.view-market .app{display:none}
 .mk-breadth-bar i.flat{background:#cbd5e1}
 .mk-breadth-bar i.down{background:linear-gradient(90deg,#43c78f,#0a9d63)}
 .mk-breadth-extra{
-  display:grid;grid-template-columns:1.25fr 1fr 1.25fr;gap:6px;
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;
   padding:7px 12px 9px;border-top:1px dashed var(--border2);
 }
 .mk-breadth-extra div{display:flex;flex-direction:column;gap:1px;min-width:0}
@@ -1659,6 +1659,8 @@ body:not(.authed) footer{display:none}
         <div class="mk-breadth-bar"><i class="up" id="mkUpBar"></i><i class="flat" id="mkFlatBar"></i><i class="down" id="mkDownBar"></i></div>
         <div class="mk-breadth-extra">
           <div><span>两市成交</span><b id="mkTurnover">--</b></div>
+          <div><span>融资余额 · T-1</span><b id="mkMargin">--</b></div>
+          <div><span>融资净买入 · T-1</span><b id="mkMarginNet">--</b></div>
           <div><span>涨跌比</span><b id="mkRatio2">--</b></div>
           <div><span>涨停 / 跌停</span><b><em class="up" id="mkLimitUp">--</em><em class="mk-sep">/</em><em class="down" id="mkLimitDown">--</em></b></div>
         </div>
@@ -2164,6 +2166,10 @@ function marketName(code){
   if(/^(4|8)/.test(code)) return '北交所';
   if(code.indexOf('5') === 0) return '沪市ETF';
   return codePrefix(code) === 'sh' ? '沪市主板' : '深市主板';
+}
+/* ETF / LOF：沪市 5 开头，深市 15x / 16x / 18x */
+function isEtfCode(code){
+  return /^5\d{5}$/.test(code) || /^1[568]\d{4}$/.test(code);
 }
 function normStock(s){
   var pre = codePrefix(s.code);
@@ -3454,6 +3460,10 @@ function parseTencentFull(raw, isIndex){
   for(var i = 0; i < 5; i++) bids.push({ price:num(a[9 + i*2]),  vol:num(a[10 + i*2]) });  /* 买1..买5 */
   for(var j = 0; j < 5; j++) asks.push({ price:num(a[19 + j*2]), vol:num(a[20 + j*2]) });  /* 卖1..卖5 */
   q._bid = { bids:bids, asks:asks, time:a[30] || '' };
+  /* ETF / LOF 专属：IOPV、溢价率、净值、份额、规模（股票无这些字段） */
+  if(a[61] === 'ETF'){
+    q._etf = { iopv:num(a[78]), prem:num(a[77]), nav:num(a[81]), share:num(a[72]), scale:num(a[44]) };
+  }
   return q;
 }
 
@@ -3823,6 +3833,35 @@ function ensureAuctionBackfill(st){
     if(!rec || auctionOfToday(st.cfg.code)) return;
     rec.pre = st.quote ? num(st.quote.f60) : null;
     auctionPut(st.cfg.code, rec);
+    markDirty('ind:' + st.cfg.code);
+  }).catch(function(){});
+}
+/* ==================== 融资融券（交易所 T-1 数据） ====================
+   数据源：东财数据中心个股两融明细，接口允许跨域，页面直接 fetch。
+   同一标的每天只取一次，失败 10 分钟后重试。 */
+var MARGIN_URL = 'https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPTA_WEB_RZRQ_GGMX'
+  + '&columns=ALL&pageNumber=1&pageSize=1&sortColumns=DATE&sortTypes=-1&source=WEB&client=WEB&filter=(scode%3D%22';
+function fetchMargin(code){
+  var ctl = window.AbortController ? new AbortController() : null;
+  var timer = ctl ? setTimeout(function(){ ctl.abort(); }, 8000) : 0;
+  return fetch(MARGIN_URL + code + '%22)', ctl ? { signal:ctl.signal } : undefined).then(function(r){
+    if(!r.ok) throw new Error('margin http ' + r.status);
+    return r.json();
+  }).then(function(d){
+    if(timer) clearTimeout(timer);
+    var row = d && d.result && d.result.data && d.result.data[0];
+    return row || null;
+  });
+}
+function ensureMargin(st){
+  if(!st) return;
+  var day = todayStr();
+  if(st.marginDay === day) return;
+  if(st.marginAt && Date.now() - st.marginAt < 600000) return;
+  st.marginAt = Date.now();
+  fetchMargin(st.cfg.code).then(function(row){
+    st.margin = row;
+    st.marginDay = day;
     markDirty('ind:' + st.cfg.code);
   }).catch(function(){});
 }
@@ -5207,6 +5246,15 @@ function buildCard(st){
     ['营业总收入','revenue'], ['营收同比','revenueYoy'], ['毛利率','grossMargin'], ['净利率','netMargin'],
     ['资产负债率','debtRatio'], ['总市值','mktCap'], ['流通市值','floatCap']
   ];
+  var indKeysMargin = [
+    ['融资余额','mRzye'], ['融资买入','mRzmre'], ['融资净买入','mRzjme'], ['融券余额','mRqye'],
+    ['融券余量','mRqyl'], ['两融余额','mRzrqye'], ['融资余额占流通市值','mRzyezb'], ['融资余额环比','mFinGr'],
+    ['5日融资买入','mRzmre5d'], ['5日融资净买','mRzjme5d'], ['10日融资净买','mRzjme10d'], ['数据日期','mDate']
+  ];
+  var indKeysEtf = [
+    ['IOPV 实时估值','eIopv'], ['溢价率','ePrem'], ['最新净值 (T-1)','eNav'],
+    ['基金份额','eShare'], ['基金规模','eScale'], ['期现状态','eArb']
+  ];
   function gridHTML(keys){
     return keys.map(function(it){
       return '<div class="ind-item"><div class="k">' + it[0] + '</div><div class="v" data-ind="' + it[1] + '">--</div></div>';
@@ -5308,12 +5356,14 @@ function buildCard(st){
         '<div class="panel"><h3><span>五档盘口</span><span class="hint" data-el="bidTime"></span></h3>' +
           '<div class="bid-state" data-el="bidState"></div><div class="bids" data-el="bids"></div></div>' +
         '<div class="panel"><h3><span>盘口数据</span>' +
-          '<div class="ind-tabs" data-el="indTabs"><button class="active" data-ind-tab="quote">行情</button><button data-ind-tab="fund">资金</button><button data-ind-tab="fin">基本面</button></div>' +
+          '<div class="ind-tabs" data-el="indTabs"><button class="active" data-ind-tab="quote">行情</button><button data-ind-tab="fund">资金</button><button data-ind-tab="fin">基本面</button><button data-ind-tab="margin">两融</button><button data-ind-tab="etf" data-el="indTabEtf" style="display:none">ETF</button></div>' +
         '</h3>' +
           '<div class="ind-wrap">' +
             '<div class="ind-grid" data-el="indGridQuote">' + gridHTML(indKeysQuote) + '</div>' +
             '<div class="ind-grid" data-el="indGridFund" style="display:none">' + gridHTML(indKeysFund) + '</div>' +
             '<div class="ind-grid" data-el="indGridFin" style="display:none">' + gridHTML(indKeysFin) + '</div>' +
+            '<div class="ind-grid" data-el="indGridMargin" style="display:none">' + gridHTML(indKeysMargin) + '</div>' +
+            '<div class="ind-grid" data-el="indGridEtf" style="display:none">' + gridHTML(indKeysEtf) + '</div>' +
           '</div></div>' +
         '<div class="detail-panel panel">' +
           '<div class="detail-head">' +
@@ -5348,7 +5398,7 @@ function buildCard(st){
   /* 缓存元素引用 */
   var els = {};
   el.querySelectorAll('[data-el]').forEach(function(n){ els[n.getAttribute('data-el')] = n; });
-  [indKeysQuote, indKeysFund, indKeysFin].forEach(function(list){
+  [indKeysQuote, indKeysFund, indKeysFin, indKeysMargin, indKeysEtf].forEach(function(list){
     list.forEach(function(it){
       var n = el.querySelector('[data-ind="' + it[1] + '"]');
       if(n) els['ind_' + it[1]] = n;
@@ -5480,15 +5530,16 @@ function buildCard(st){
     markDirty('charts:' + activeCode);
   });
 
-  /* 指标组切换（行情 / 资金 / 基本面） */
+  /* 指标组切换（行情 / 资金 / 基本面 / 两融 / ETF） */
   els.indTabs.addEventListener('click', function(ev){
     var btn = ev.target.closest('button');
     if(!btn) return;
     var tab = btn.getAttribute('data-ind-tab');
     els.indTabs.querySelectorAll('button').forEach(function(b){ b.classList.toggle('active', b === btn); });
-    els.indGridQuote.style.display = tab === 'quote' ? '' : 'none';
-    els.indGridFund.style.display = tab === 'fund' ? '' : 'none';
-    els.indGridFin.style.display = tab === 'fin' ? '' : 'none';
+    var grids = { quote:els.indGridQuote, fund:els.indGridFund, fin:els.indGridFin, margin:els.indGridMargin, etf:els.indGridEtf };
+    Object.keys(grids).forEach(function(k){
+      if(grids[k]) grids[k].style.display = k === tab ? '' : 'none';
+    });
   });
 
   /* 成交明细 / 提醒记录 / 资讯 面板切换 */
@@ -5613,6 +5664,16 @@ function refreshCard(){
   renderSideActive();
   renderKlBar();
   renderChipToggle();
+  /* ETF 页签只对 ETF / LOF 显示；从 ETF 切回股票时退回行情页签 */
+  var etfBtn = cardEls && cardEls.indTabEtf;
+  if(etfBtn){
+    var isEtf = isEtfCode(activeCode);
+    etfBtn.style.display = isEtf ? '' : 'none';
+    if(!isEtf && etfBtn.classList.contains('active')){
+      var qb = cardEls.indTabs.querySelector('[data-ind-tab="quote"]');
+      if(qb) qb.click();
+    }
+  }
   /* 立即拉取该股票详情数据（分时/明细/资金流/财务/K线） */
   tickTrends(); tickDetails(); tickFFlow(); tickFund();
   ensureSignalData(st);                        /* 日K + 周K + 分钟周期（多周期超买超卖） */
@@ -6309,6 +6370,38 @@ function updateIndicators(st){
   set('debtRatio', fd.debtRatio != null ? fmt(fd.debtRatio) + '%' : '--');
   set('mktCap', fmtMoney(num(q.f116)) + '元');
   set('floatCap', fmtMoney(num(q.f117)) + '元');
+  /* —— 两融组（交易所 T-1 数据） —— */
+  var mg = st.margin;
+  if(mg){
+    var mv = function(v){ return (v === null || v === undefined) ? '--' : fmtMoney(v) + '元'; };
+    var sv = function(v){ return (v === null || v === undefined) ? '--' : (v > 0 ? '+' : (v < 0 ? '-' : '')) + fmtMoney(Math.abs(v)) + '元'; };
+    set('mRzye', mv(mg.RZYE));
+    set('mRzmre', mv(mg.RZMRE));
+    set('mRzjme', sv(mg.RZJME), mg.RZJME == null ? '' : clsOf(mg.RZJME, 0));
+    set('mRqye', mv(mg.RQYE));
+    set('mRqyl', mg.RQYL == null ? '--' : (mg.RQYL >= 1e8 ? (mg.RQYL / 1e8).toFixed(2) + '亿股' : (mg.RQYL / 1e4).toFixed(2) + '万股'));
+    set('mRzrqye', mv(mg.RZRQYE));
+    set('mRzyezb', mg.RZYEZB == null ? '--' : mg.RZYEZB.toFixed(2) + '%');
+    set('mFinGr', mg.FIN_BALANCE_GR == null ? '--' : fmtPct(mg.FIN_BALANCE_GR), mg.FIN_BALANCE_GR == null ? '' : clsOf(mg.FIN_BALANCE_GR, 0));
+    set('mRzmre5d', mv(mg.RZMRE5D));
+    set('mRzjme5d', sv(mg.RZJME5D), mg.RZJME5D == null ? '' : clsOf(mg.RZJME5D, 0));
+    set('mRzjme10d', sv(mg.RZJME10D), mg.RZJME10D == null ? '' : clsOf(mg.RZJME10D, 0));
+    set('mDate', (mg.DATE || '').slice(0, 10) || '--');
+  } else {
+    ['mRzye','mRzmre','mRzjme','mRqye','mRqyl','mRzrqye','mRzyezb','mFinGr','mRzmre5d','mRzjme5d','mRzjme10d'].forEach(function(k){ set(k, '--'); });
+    set('mDate', st.marginDay ? '无两融数据' : '加载中…');
+  }
+  /* —— ETF 组（ETF / LOF 行情自带 _etf） —— */
+  var et = q._etf;
+  if(et){
+    var prem = et.prem != null ? et.prem : ((et.iopv && cur) ? (cur - et.iopv) / et.iopv * 100 : null);
+    set('eIopv', et.iopv ? fmt(et.iopv, 3) : '--');
+    set('ePrem', prem == null ? '--' : fmtPct(prem), prem == null ? '' : clsOf(prem, 0));
+    set('eNav', et.nav ? fmt(et.nav, 4) : '--');
+    set('eShare', et.share ? (et.share / 1e8).toFixed(2) + '亿份' : '--');
+    set('eScale', et.scale ? et.scale.toFixed(2) + '亿元' : '--');
+    set('eArb', prem == null ? '--' : (prem > 0.1 ? '溢价 · 可申购套利' : (prem < -0.1 ? '折价 · 可赎回套利' : '贴近净值')));
+  }
   /* 时间 */
   if(e.ind_time) setText(e.ind_time, clockStr());
   /* 明日涨跌停 */
@@ -7702,9 +7795,23 @@ var MK = {
   limits:null, limitAt:0, limitBusy:false,
   boards:null, boardAt:0, boardBusy:false, boardFail:false,
   pools:null, poolAt:0, poolBusy:false, poolFail:false,
+  margin:null, marginAt:0,
   indDir:'up', conDir:'up', poolTab:'up',
   hoverIdx:-1, raf:null
 };
+/* 市场两融（沪深北合计，交易所 T-1）：每 10 分钟更新一次 */
+var MK_MARGIN_URL = 'https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPTA_RZRQ_LSHJ'
+  + '&columns=ALL&pageNumber=1&pageSize=2&sortColumns=DIM_DATE&sortTypes=-1&source=WEB&client=WEB';
+function mkFetchMargin(){
+  return fetch(MK_MARGIN_URL).then(function(r){
+    if(!r.ok) throw new Error('margin http ' + r.status);
+    return r.json();
+  }).then(function(d){
+    var rows = d && d.result && d.result.data;
+    if(!rows || !rows.length) throw new Error('bad margin');
+    return { cur:rows[0], prev:rows[1] || null };
+  });
+}
 var BD = { open:false, code:'', name:'', kind:'', pct:null, count:0, list:null, sort:'up', filter:'', loading:false };
 var MK_SEL_KEY = 'dp_mk_sel_v2';
 var MK_DIR_KEY = 'dp_mk_dirs_v1';
@@ -8010,6 +8117,10 @@ function mkRefresh(force){
     MK.limitAt = now;
     mkFetchLimits().then(function(d){ MK.limits = d; renderMkBreadth(); }).catch(function(){});
   }
+  if(force || now - MK.marginAt > 600000){
+    MK.marginAt = now;
+    mkFetchMargin().then(function(d){ MK.margin = d; renderMkBreadth(); }).catch(function(){});
+  }
   mkRefreshBoards(force);
   if(force || now - MK.poolAt > 30000){
     if(!MK.poolBusy){
@@ -8108,6 +8219,16 @@ function renderMkBreadth(){
   var bj = state.indexes['0.899050'] && state.indexes['0.899050'].data;
   var amt = (num(sh && sh.f48) || 0) + (num(sz && sz.f48) || 0) + (num(bj && bj.f48) || 0);
   setText($('#mkTurnover'), amt > 0 ? fmtMoney(amt) + '元' : '--');
+  /* 市场两融（T-1） */
+  var mg = MK.margin && MK.margin.cur;
+  if(mg){
+    setText($('#mkMargin'), mg.RZYE ? fmtMoney(mg.RZYE) + '元' : '--');
+    var net = num(mg.RZJME), netEl = $('#mkMarginNet');
+    if(netEl){
+      setText(netEl, net === null ? '--' : (net > 0 ? '+' : (net < 0 ? '-' : '')) + fmtMoney(Math.abs(net)) + '元');
+      setCls(netEl, net === null ? 'flat' : clsOf(net, 0));
+    }
+  }
 }
 function renderMkDist(failed){
   var box = $('#mkDist');
@@ -9014,6 +9135,7 @@ var tickFast = guarded('fast', function(){
     });
     var st = activeSt();
     ensureAuctionBackfill(st);   /* 当日无竞价快照时用逐笔回填一次 */
+    ensureMargin(st);            /* 两融 T-1 数据：每标每天取一次 */
     checkFundFlip(st);
     checkHeatCross(st);
     if(watchPanelOpen) renderWatchLevels();

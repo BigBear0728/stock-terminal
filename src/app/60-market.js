@@ -34,9 +34,23 @@ var MK = {
   limits:null, limitAt:0, limitBusy:false,
   boards:null, boardAt:0, boardBusy:false, boardFail:false,
   pools:null, poolAt:0, poolBusy:false, poolFail:false,
+  margin:null, marginAt:0,
   indDir:'up', conDir:'up', poolTab:'up',
   hoverIdx:-1, raf:null
 };
+/* 市场两融（沪深北合计，交易所 T-1）：每 10 分钟更新一次 */
+var MK_MARGIN_URL = 'https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPTA_RZRQ_LSHJ'
+  + '&columns=ALL&pageNumber=1&pageSize=2&sortColumns=DIM_DATE&sortTypes=-1&source=WEB&client=WEB';
+function mkFetchMargin(){
+  return fetch(MK_MARGIN_URL).then(function(r){
+    if(!r.ok) throw new Error('margin http ' + r.status);
+    return r.json();
+  }).then(function(d){
+    var rows = d && d.result && d.result.data;
+    if(!rows || !rows.length) throw new Error('bad margin');
+    return { cur:rows[0], prev:rows[1] || null };
+  });
+}
 var BD = { open:false, code:'', name:'', kind:'', pct:null, count:0, list:null, sort:'up', filter:'', loading:false };
 var MK_SEL_KEY = 'dp_mk_sel_v2';
 var MK_DIR_KEY = 'dp_mk_dirs_v1';
@@ -342,6 +356,10 @@ function mkRefresh(force){
     MK.limitAt = now;
     mkFetchLimits().then(function(d){ MK.limits = d; renderMkBreadth(); }).catch(function(){});
   }
+  if(force || now - MK.marginAt > 600000){
+    MK.marginAt = now;
+    mkFetchMargin().then(function(d){ MK.margin = d; renderMkBreadth(); }).catch(function(){});
+  }
   mkRefreshBoards(force);
   if(force || now - MK.poolAt > 30000){
     if(!MK.poolBusy){
@@ -440,6 +458,16 @@ function renderMkBreadth(){
   var bj = state.indexes['0.899050'] && state.indexes['0.899050'].data;
   var amt = (num(sh && sh.f48) || 0) + (num(sz && sz.f48) || 0) + (num(bj && bj.f48) || 0);
   setText($('#mkTurnover'), amt > 0 ? fmtMoney(amt) + '元' : '--');
+  /* 市场两融（T-1） */
+  var mg = MK.margin && MK.margin.cur;
+  if(mg){
+    setText($('#mkMargin'), mg.RZYE ? fmtMoney(mg.RZYE) + '元' : '--');
+    var net = num(mg.RZJME), netEl = $('#mkMarginNet');
+    if(netEl){
+      setText(netEl, net === null ? '--' : (net > 0 ? '+' : (net < 0 ? '-' : '')) + fmtMoney(Math.abs(net)) + '元');
+      setCls(netEl, net === null ? 'flat' : clsOf(net, 0));
+    }
+  }
 }
 function renderMkDist(failed){
   var box = $('#mkDist');

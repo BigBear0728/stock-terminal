@@ -802,6 +802,10 @@ function parseTencentFull(raw, isIndex){
   for(var i = 0; i < 5; i++) bids.push({ price:num(a[9 + i*2]),  vol:num(a[10 + i*2]) });  /* 买1..买5 */
   for(var j = 0; j < 5; j++) asks.push({ price:num(a[19 + j*2]), vol:num(a[20 + j*2]) });  /* 卖1..卖5 */
   q._bid = { bids:bids, asks:asks, time:a[30] || '' };
+  /* ETF / LOF 专属：IOPV、溢价率、净值、份额、规模（股票无这些字段） */
+  if(a[61] === 'ETF'){
+    q._etf = { iopv:num(a[78]), prem:num(a[77]), nav:num(a[81]), share:num(a[72]), scale:num(a[44]) };
+  }
   return q;
 }
 
@@ -1171,6 +1175,35 @@ function ensureAuctionBackfill(st){
     if(!rec || auctionOfToday(st.cfg.code)) return;
     rec.pre = st.quote ? num(st.quote.f60) : null;
     auctionPut(st.cfg.code, rec);
+    markDirty('ind:' + st.cfg.code);
+  }).catch(function(){});
+}
+/* ==================== 融资融券（交易所 T-1 数据） ====================
+   数据源：东财数据中心个股两融明细，接口允许跨域，页面直接 fetch。
+   同一标的每天只取一次，失败 10 分钟后重试。 */
+var MARGIN_URL = 'https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPTA_WEB_RZRQ_GGMX'
+  + '&columns=ALL&pageNumber=1&pageSize=1&sortColumns=DATE&sortTypes=-1&source=WEB&client=WEB&filter=(scode%3D%22';
+function fetchMargin(code){
+  var ctl = window.AbortController ? new AbortController() : null;
+  var timer = ctl ? setTimeout(function(){ ctl.abort(); }, 8000) : 0;
+  return fetch(MARGIN_URL + code + '%22)', ctl ? { signal:ctl.signal } : undefined).then(function(r){
+    if(!r.ok) throw new Error('margin http ' + r.status);
+    return r.json();
+  }).then(function(d){
+    if(timer) clearTimeout(timer);
+    var row = d && d.result && d.result.data && d.result.data[0];
+    return row || null;
+  });
+}
+function ensureMargin(st){
+  if(!st) return;
+  var day = todayStr();
+  if(st.marginDay === day) return;
+  if(st.marginAt && Date.now() - st.marginAt < 600000) return;
+  st.marginAt = Date.now();
+  fetchMargin(st.cfg.code).then(function(row){
+    st.margin = row;
+    st.marginDay = day;
     markDirty('ind:' + st.cfg.code);
   }).catch(function(){});
 }
