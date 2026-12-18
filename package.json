@@ -1,6 +1,6 @@
 {
   "name": "dingpantai",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "单文件 A 股盯盘台：src 维护源码，build 生成可直接打开的 index.html",
   "scripts": {
