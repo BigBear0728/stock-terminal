@@ -111,16 +111,15 @@ function buildCard(st){
         '</div>' +
       '</div>' +
       '<div class="data-col">' +
-        '<div class="panel auction-panel"><h3><span>集合竞价</span><span class="hint" data-el="aucHint">--</span></h3>' +
+        '<div class="panel auction-panel" data-el="aucPanel"><h3><span>集合竞价</span><span class="hint" data-el="aucHint">--</span></h3>' +
           '<div class="auc-grid">' +
-            '<div class="auc-cell"><i>竞价价</i><b data-el="aucPrice">--</b></div>' +
-            '<div class="auc-cell"><i>竞价涨幅</i><b data-el="aucPct">--</b></div>' +
-            '<div class="auc-cell"><i>竞价换手</i><b data-el="aucTurn">--</b></div>' +
-            '<div class="auc-cell"><i>竞价量</i><b data-el="aucVol">--</b></div>' +
-            '<div class="auc-cell"><i>竞价额</i><b data-el="aucAmt">--</b></div>' +
-            '<div class="auc-cell"><i>较昨日竞价额</i><b data-el="aucVs">--</b></div>' +
+            '<div class="auc-cell" title="竞价成交价（即开盘价）"><i>竞价价</i><b data-el="aucPrice">--</b></div>' +
+            '<div class="auc-cell" title="相对昨收的竞价涨幅"><i>竞价涨幅</i><b data-el="aucPct">--</b></div>' +
+            '<div class="auc-cell" title="竞价量 ÷ 流通股本"><i>竞价换手</i><b data-el="aucTurn">--</b></div>' +
+            '<div class="auc-cell" title="09:25 集合竞价成交量（手）"><i>竞价量</i><b data-el="aucVol">--</b></div>' +
+            '<div class="auc-cell" title="09:25 集合竞价成交额"><i>竞价额</i><b data-el="aucAmt">--</b></div>' +
+            '<div class="auc-cell" title="与上一交易日竞价额的变化"><i>较昨额</i><b data-el="aucVs">--</b></div>' +
           '</div>' +
-          '<div class="auc-note" data-el="aucNote">09:15-09:30 采集 · 盘后为当日快照</div>' +
         '</div>' +
         '<div class="panel"><h3><span>五档盘口</span><span class="hint" data-el="bidTime"></span></h3>' +
           '<div class="bid-state" data-el="bidState"></div><div class="bids" data-el="bids"></div></div>' +
@@ -1012,14 +1011,14 @@ function updateAuction(st){
   put(e.aucVs, vs === null ? '--' : fmtPct(vs), vs === null ? '' : clsOf(vs, 0));
   if(auctionRunning()){
     setText(e.aucHint, '竞价中');
-    setText(e.aucNote, '每 3 秒刷新 · 09:25 后为最终撮合结果');
+    e.aucPanel && (e.aucPanel.title = '竞价撮合中 · 每 3 秒刷新 · 09:25 后为最终撮合结果');
   } else if(rec){
     setText(e.aucHint, '已采集');
-    setText(e.aucNote, (rec.src === 'tick' ? '逐笔回补 ' : '快照 ') + (rec.t || '') +
+    e.aucPanel && (e.aucPanel.title = (rec.src === 'tick' ? '逐笔回补 ' : '快照 ') + (rec.t || '') +
       (prev ? ' · 对比 ' + prev.day.slice(5) : ''));
   } else {
     setText(e.aucHint, '未采集');
-    setText(e.aucNote, '开盘前 09:15-09:30 打开页面即可采集当日竞价');
+    e.aucPanel && (e.aucPanel.title = '今日未采集：开盘前 09:15-09:30 打开页面即可采集');
   }
 }
 function updateIndicators(st){

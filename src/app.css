@@ -365,7 +365,12 @@ footer{
 .chart-tip b{font-weight:700}
 
 /* ============ 右数据栏：五档 / 指标 / 明细 ============ */
-.data-col{display:grid;grid-template-rows:auto auto auto minmax(0,1fr);gap:8px;min-width:0;min-height:0}
+.data-col{
+  display:grid;grid-template-rows:max-content max-content max-content minmax(120px,1fr);gap:6px;
+  min-width:0;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding-right:2px;
+}
+.data-col::-webkit-scrollbar{width:5px}
+.data-col::-webkit-scrollbar-thumb{background:#d7dbe2;border-radius:3px}
 .panel{border:1px solid var(--border2);border-radius:10px;background:#fff;overflow:hidden;display:flex;flex-direction:column}
 .panel h3{
   font-size:11.5px;font-weight:700;color:var(--text2);letter-spacing:.2px;
@@ -397,17 +402,17 @@ footer{
 .ind-tabs button.active{color:var(--accent);background:#eef4ff;border-color:#dbe6ff;font-weight:700}
 .ind-wrap{padding:4px 10px 8px;display:flex;flex-direction:column;flex:1 1 auto;min-height:0}
 .ind-grid{
-  display:grid;grid-template-columns:1fr 1fr;gap:0 14px;
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 12px;
 }
-.ind-item{display:flex;align-items:baseline;justify-content:space-between;gap:6px;height:23px;padding:0 1px;white-space:nowrap}
+@media (max-width:1499px){.ind-grid{grid-template-columns:1fr 1fr}}
+.ind-item{display:flex;align-items:baseline;justify-content:space-between;gap:6px;height:21px;padding:0 1px;white-space:nowrap}
 .ind-item .k{font-size:11px;color:var(--text3)}
 .ind-item .v{font-size:12.5px;font-weight:600;text-align:right}
 /* ============ 集合竞价 ============ */
-.auc-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px 12px;padding:6px 10px 2px}
-.auc-cell{display:flex;flex-direction:column;gap:1px;min-width:0}
-.auc-cell i{font-size:10px;font-style:normal;color:var(--text3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.auc-cell b{font-size:12.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:color .35s}
-.auc-note{padding:2px 10px 7px;font-size:10px;color:var(--text3);line-height:1.4}
+.auc-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:0 8px;padding:5px 10px 7px}
+.auc-cell{display:flex;flex-direction:column;min-width:0;line-height:1.35}
+.auc-cell i{font-size:9.5px;font-style:normal;color:var(--text3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.auc-cell b{font-size:11.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:color .35s}
 /* ============ 明细 ============ */
 .detail-panel{margin:0}
 .detail-head{
@@ -1321,7 +1326,7 @@ footer{color:#a3aec0}
 .heat-bar button.active{background:var(--accent)}
 .sub2-tabs button{border-radius:6px}
 .chart-tip{border-radius:9px;box-shadow:0 6px 20px rgba(15,23,42,.1)}
-.bid-row{height:24px}
+.bid-row{height:21px}
 .bid-bar{border-radius:4px}
 .bid-state{
   display:none;align-items:center;gap:8px;margin:6px 9px 2px;padding:6px 9px;
