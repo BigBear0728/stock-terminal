@@ -89,45 +89,72 @@
   <section class="detail" id="detail"></section>
 </main>
 
-<!-- ==================== 大盘概览 ==================== -->
+<!-- ==================== 大盘概览 v2 ==================== -->
 <main class="market-view" id="marketView">
   <div class="mk-head">
     <div class="mk-title">
       <h2>大盘概览</h2>
-      <p>沪深京主要指数 · 市场情绪 · 板块强弱 · 涨停复盘</p>
+      <p>指数走向 · 市场情绪 · 资金流向 · 板块轮动 · 涨停复盘</p>
     </div>
     <div class="mk-head-right">
       <div class="mk-chip"><i>涨跌比</i><b id="mkRatio">--</b></div>
       <div class="mk-chip"><i>市场情绪</i><b id="mkMood">--</b></div>
+      <div class="mk-chip"><i>市场风格</i><b id="mkStyle">--</b></div>
+      <div class="mk-chip"><i>两市成交</i><b id="mkHeadTurnover">--</b></div>
       <div class="mk-live"><span class="status-dot" id="mkDot"></span><span id="mkTime">--</span></div>
     </div>
   </div>
+
   <div class="mk-cards" id="mkCards"></div>
-  <div class="mk-body">
-    <section class="mk-chart panel">
-      <div class="mk-chart-head">
-        <div class="mk-chart-title">
-          <h3 id="mkChartTitle">上证指数</h3>
-          <span id="mkChartCode">000001</span>
-          <span class="mk-tag">指数</span>
-        </div>
-        <div class="mk-chart-tools">
-          <div class="mk-chart-stats" id="mkChartStats"></div>
-          <span class="mk-quote" id="mkQuote">--</span>
-          <div class="mk-tabs" id="mkTabs">
-            <button type="button" data-mkmode="trend" class="active">分时</button>
-            <button type="button" data-mkmode="day">日K</button>
+
+  <div class="mk-grid">
+    <div class="mk-col-main">
+      <section class="mk-chart panel">
+        <div class="mk-chart-head">
+          <div class="mk-chart-title">
+            <h3 id="mkChartTitle">上证指数</h3>
+            <span id="mkChartCode">000001</span>
+            <span class="mk-tag">指数</span>
+          </div>
+          <div class="mk-chart-tools">
+            <div class="mk-chart-stats" id="mkChartStats"></div>
+            <span class="mk-quote" id="mkQuote">--</span>
+            <div class="mk-tabs" id="mkTabs">
+              <button type="button" data-mkmode="trend" class="active">分时</button>
+              <button type="button" data-mkmode="day">日K</button>
+            </div>
           </div>
         </div>
-      </div>
-      <div class="mk-canvas-wrap">
-        <canvas id="mkCanvas"></canvas>
-        <div class="chart-tip" id="mkTip"></div>
-      </div>
-    </section>
+        <div class="mk-canvas-wrap">
+          <canvas id="mkCanvas"></canvas>
+          <div class="chart-tip" id="mkTip"></div>
+        </div>
+        <div class="mk-trend-read" id="mkTrendRead"></div>
+      </section>
+
+      <section class="mk-flow panel">
+        <div class="mk-panel-head">
+          <h3>两市资金流向 <span class="hint">主力净流入 · 沪+深 · 日线</span></h3>
+          <div class="mk-mini-tabs" id="mkFlowTabs">
+            <button type="button" data-flow="5" class="active">5日</button>
+            <button type="button" data-flow="10">10日</button>
+          </div>
+        </div>
+        <div class="mk-flow-body">
+          <div class="mk-flow-left">
+            <div class="mk-flow-label">今日主力净流入</div>
+            <div class="mk-flow-sum" id="mkFlowSum">--</div>
+            <div class="mk-flow-sub" id="mkFlowSub">--</div>
+            <div class="mk-flow-detail" id="mkFlowDetail"></div>
+          </div>
+          <div class="mk-flow-chart"><canvas id="mkFlowCanvas"></canvas></div>
+        </div>
+      </section>
+    </div>
+
     <aside class="mk-side">
       <section class="panel mk-breadth">
-        <h3>市场温度 <span class="hint">沪深京 · 实时</span></h3>
+        <h3>市场温度 <span class="hint" id="mkBreadthHint">沪深京 · 实时</span></h3>
         <div class="mk-mood">
           <div class="mk-mood-top">
             <span>情绪指数</span>
@@ -144,10 +171,23 @@
         <div class="mk-breadth-bar"><i class="up" id="mkUpBar"></i><i class="flat" id="mkFlatBar"></i><i class="down" id="mkDownBar"></i></div>
         <div class="mk-breadth-extra">
           <div><span>两市成交</span><b id="mkTurnover">--</b></div>
+          <div><span>昨日成交</span><b id="mkTurnoverPrev">--</b></div>
+          <div><span>较昨日</span><b id="mkTurnoverVs">--</b></div>
           <div><span>涨跌比</span><b id="mkRatio2">--</b></div>
-          <div><span>涨停 / 跌停</span><b><em class="up" id="mkLimitUp">--</em><em class="mk-sep">/</em><em class="down" id="mkLimitDown">--</em></b></div>
+          <div><span>涨停 / 跌停 / 炸板</span><b><em class="up" id="mkLimitUp">--</em><em class="mk-sep">/</em><em class="down" id="mkLimitDown">--</em><em class="mk-sep">/</em><em class="warn" id="mkBroken">--</em></b></div>
+          <div><span>封板率</span><b id="mkSealRate">--</b></div>
+          <div><span>融资余额 · T-1</span><b id="mkMargin">--</b></div>
+          <div><span>融资净买入 · T-1</span><b id="mkMarginNet">--</b></div>
+          <div><span>连板家数</span><b id="mkLianban">--</b></div>
         </div>
       </section>
+
+      <section class="panel mk-pulse">
+        <h3>情绪走势 <span class="hint" id="mkPulseHint">上涨占比 · 每分钟采样</span></h3>
+        <div class="mk-pulse-wrap"><canvas id="mkPulseCanvas"></canvas></div>
+        <div class="mk-pulse-foot" id="mkPulseFoot">--</div>
+      </section>
+
       <section class="panel mk-dist">
         <h3>涨跌分布 <span class="hint" id="mkDistTime">--</span></h3>
         <div class="mk-dist-sum" id="mkDistSum">--</div>
@@ -155,28 +195,77 @@
       </section>
     </aside>
   </div>
+
+  <div class="mk-sectors">
+    <section class="panel mk-rot">
+      <div class="mk-panel-head">
+        <h3>板块轮动 <span class="hint" id="mkRotHint">--</span></h3>
+        <div class="mk-rot-tools">
+          <div class="mk-mini-tabs" id="mkRotKindTabs">
+            <button type="button" data-rot-kind="ind" class="active">行业</button>
+            <button type="button" data-rot-kind="con">概念</button>
+          </div>
+          <div class="mk-mini-tabs" id="mkRotViewTabs">
+            <button type="button" data-rot-view="scatter" class="active">轮动图</button>
+            <button type="button" data-rot-view="heat">热力图</button>
+          </div>
+        </div>
+      </div>
+      <div class="mk-rot-body">
+        <div class="mk-rot-canvas" id="mkRotBox">
+          <canvas id="mkRotCanvas"></canvas>
+          <div class="chart-tip" id="mkRotTip"></div>
+        </div>
+        <div class="mk-rot-side" id="mkRotSide"></div>
+      </div>
+      <div class="mk-rot-legend" id="mkRotLegend"></div>
+    </section>
+
+    <section class="panel mk-board" id="mkBoardPanel">
+      <div class="mk-panel-head mk-board-head">
+        <div class="mk-board-title">
+          <h3 id="mkBoardTitle">行业板块</h3>
+          <div class="mk-mini-tabs" id="mkKindTabs">
+            <button type="button" data-kind="ind" class="active">行业</button>
+            <button type="button" data-kind="con">概念</button>
+          </div>
+        </div>
+        <div class="mk-mini-tabs" id="mkSortTabs">
+          <button type="button" data-sort="pct" class="active">涨幅</button>
+          <button type="button" data-sort="pctAsc">跌幅</button>
+          <button type="button" data-sort="amt">成交额</button>
+          <button type="button" data-sort="d5">5日</button>
+        </div>
+      </div>
+      <div class="mk-btable" id="mkBoardTable">
+        <div class="mk-bhead">
+          <span class="rk">#</span><span class="bn">板块 / 领涨股</span><span class="bp">涨跌</span>
+          <span class="b5">5日</span><span class="b20">20日</span><span class="ba">成交额</span>
+        </div>
+        <div class="mk-brows" id="mkBoardRows"><div class="mk-empty">板块加载中…</div></div>
+      </div>
+      <div class="mk-btable-foot" id="mkBoardFoot">--</div>
+    </section>
+  </div>
+
   <div class="mk-bottom">
-    <section class="panel mk-board">
-      <div class="mk-board-head">
-        <h3>行业板块 <span class="hint">龙头股同步</span></h3>
-        <div class="mk-mini-tabs" id="mkIndTabs"><button type="button" data-bd-dir="up" class="active">涨幅</button><button type="button" data-bd-dir="down">跌幅</button></div>
-      </div>
-      <div class="mk-board-list" id="mkIndList"><div class="mk-empty">加载中…</div></div>
-    </section>
-    <section class="panel mk-board">
-      <div class="mk-board-head">
-        <h3>概念板块 <span class="hint">题材热度</span></h3>
-        <div class="mk-mini-tabs" id="mkConTabs"><button type="button" data-bd-dir="up" class="active">涨幅</button><button type="button" data-bd-dir="down">跌幅</button></div>
-      </div>
-      <div class="mk-board-list" id="mkConList"><div class="mk-empty">加载中…</div></div>
-    </section>
     <section class="panel mk-pool">
-      <div class="mk-board-head">
+      <div class="mk-panel-head mk-board-head">
         <h3>涨跌停池 <span class="hint" id="mkPoolHint">--</span></h3>
-        <div class="mk-mini-tabs" id="mkPoolTabs"><button type="button" data-pool="up" class="active">涨停</button><button type="button" data-pool="down">跌停</button></div>
+        <div class="mk-mini-tabs" id="mkPoolTabs">
+          <button type="button" data-pool="up" class="active">涨停</button>
+          <button type="button" data-pool="down">跌停</button>
+          <button type="button" data-pool="broken">炸板</button>
+        </div>
       </div>
       <div class="mk-ladder" id="mkLadder"></div>
       <div class="mk-pool-list" id="mkPoolList"><div class="mk-empty">加载中…</div></div>
+    </section>
+
+    <section class="panel mk-poolstats">
+      <h3>涨停强度 <span class="hint">封板质量与连板结构</span></h3>
+      <div class="mk-poolstats-grid" id="mkPoolStats"></div>
+      <div class="mk-poolstats-note" id="mkPoolStatsNote">--</div>
     </section>
   </div>
 </main>
@@ -195,10 +284,12 @@
       <div class="mk-mini-tabs" id="bdTabs">
         <button type="button" data-bd-sort="up" class="active">涨幅</button>
         <button type="button" data-bd-sort="down">跌幅</button>
+        <button type="button" data-bd-sort="amt">成交额</button>
       </div>
       <input id="bdFilter" type="text" maxlength="12" placeholder="过滤名称 / 代码">
       <span class="bd-count" id="bdCount">--</span>
     </div>
+    <div class="bd-summary" id="bdSummary"></div>
     <div class="bd-list" id="bdList"><div class="mk-empty">加载中…</div></div>
     <div class="bd-foot">点击成分股加入自选并切换到该股 · 数据来源新浪财经</div>
   </div>
@@ -241,7 +332,7 @@
 </div>
 
 <footer>
-  盯盘台 v1.1.0 · 行情：腾讯 / 新浪 / 东财公开接口 · 大盘与板块每 15-60 秒更新 · 仅供个人学习参考，不构成投资建议
+  盯盘台 v2.0.0 · 行情：腾讯 / 新浪 / 东财公开接口 · 大盘与板块每 15-60 秒更新 · 仅供个人学习参考，不构成投资建议
 </footer>
 
 <!-- ==================== 登录 / 注册 ==================== -->

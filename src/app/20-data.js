@@ -3,7 +3,8 @@ var BACKUP_KEYS = [
   'dp_watchlist_v1', 'dp_holdings_v1', 'dp_cash_v1', 'dp_target_v1',
   'dp_alert_hist_v1', 'dp_alert_cfg_v1', 'dp_alert_stock_v1',
   'dp_watch_cfg_v1', 'dp_klt_cfg_v1', 'dp_sub2_v1', 'dp_sub3_v1',
-  'dp_mk_sel_v2', 'dp_mk_dirs_v1', 'dp_heat_win', 'dp_active_v1', 'dp_auction_v1'
+  'dp_mk_sel_v2', 'dp_mk_dirs_v1', 'dp_heat_win', 'dp_active_v1', 'dp_auction_v1',
+  'dp_mk_pref_v2', 'dp_mk_board_hist_v1', 'dp_mk_pulse_v2', 'dp_mk_turnover_v1'
 ];
 function exportBackup(){
   var data = {};
@@ -1173,6 +1174,32 @@ function ensureAuctionBackfill(st){
     auctionPut(st.cfg.code, rec);
     markDirty('ind:' + st.cfg.code);
   }).catch(function(){});
+}
+/* ==================== 个股所属板块（东财 slist，接口允许跨域） ====================
+   返回该股票所属的行业 / 概念 / 地域板块及其实时涨跌幅，用于个股页“所属板块”条。 */
+function fetchStockBoards(secid){
+  var url = 'https://push2.eastmoney.com/api/qt/slist/get?spt=3&fltt=2&invt=2'
+    + '&fields=f12,f13,f14,f3,f152&secid=' + secid + '&pn=1&pz=40&po=1&np=1';
+  var ctl = window.AbortController ? new AbortController() : null;
+  var timer = ctl ? setTimeout(function(){ try{ ctl.abort(); }catch(e){} }, 8000) : 0;
+  return fetch(url, ctl ? { signal:ctl.signal } : undefined).then(function(r){
+    if(!r.ok) throw new Error('boards http ' + r.status);
+    return r.json();
+  }).then(function(d){
+    if(timer) clearTimeout(timer);
+    var rows = d && d.data && d.data.diff;
+    if(!rows || !rows.length) return null;
+    var out = [];
+    for(var i = 0; i < rows.length; i++){
+      var x = rows[i];
+      if(!x || !x.f14) continue;
+      out.push({ code:x.f12, name:String(x.f14), pct:num(x.f3) });
+    }
+    return out.length ? out : null;
+  }, function(err){
+    if(timer) clearTimeout(timer);
+    throw err;
+  });
 }
 function parseFFlow(d){
   var rows = d.klines || [];

@@ -135,7 +135,8 @@ async function waitFor(fn, timeout, step) {
 
     check('登录/注册', await ev("document.body.classList.contains('authed')"));
     check('个股卡片', await ev("document.querySelectorAll('.stock-card').length === 1"));
-    check('明日涨跌停', await ev("document.querySelector('[data-el=\"tomUp\"]').textContent !== '--'"));
+    await waitFor(() => ev("(document.querySelector('[data-el=\"tomUp\"]')||{}).textContent !== '--'"), 10000);
+    check('明日涨跌停', await ev("(document.querySelector('[data-el=\"tomUp\"]')||{}).textContent !== '--'"));
     check('集合竞价面板', await ev("document.querySelectorAll('.auction-panel .auc-cell').length === 6"));
     /* 注入一条当日竞价快照，验证面板取数与格式化（不依赖竞价时段） */
     await ev(`(function(){
@@ -147,6 +148,13 @@ async function waitFor(fn, timeout, step) {
       var book = {}; book[day] = {};
       book[day][code] = { p:10.5, pre:10, vol:1234, amt:1295700, t:'09:25:02', src:'tick' };
       localStorage.setItem(pre + 'dp_auction_v1', JSON.stringify(book));
+      /* 注入 6 日资金流缓存，让资金流面板在接口限流时也能确定性验证渲染 */
+      function ds(dt){ return dt.getFullYear() + '-' + ('0' + (dt.getMonth() + 1)).slice(-2) + '-' + ('0' + dt.getDate()).slice(-2); }
+      var rows = [];
+      for (var i = 5; i >= 0; i--) {
+        rows.push({ d: ds(new Date(Date.now() - i * 86400000)), main: (i % 2 ? 1 : -1) * 2.5e9, small: -1e9, mid: 5e8, big: 1.5e9, huge: 1e9 });
+      }
+      localStorage.setItem(pre + 'dp_mk_flow_v2', JSON.stringify({ at: Date.now(), rows: rows }));
       return code;
     })()`);
     await ev("location.reload(); true");
@@ -158,19 +166,46 @@ async function waitFor(fn, timeout, step) {
     await ev("document.getElementById('diagClose').click(); true");
 
     await ev("document.querySelector('#mainNav button[data-nav=\"market\"]').click(); true");
-    await sleep(4500);
+    await sleep(2500);
     check('大盘指数卡片 9 个', (await ev("document.querySelectorAll('#mkCards .mk-card').length")) === 9);
-    const boardRows = await ev("document.querySelectorAll('#mkIndList .mk-brow').length");
-    check('行业板块数据', boardRows > 0, '行数 ' + boardRows);
+    await waitFor(async () => (await ev("document.querySelectorAll('#mkBoardRows .mk-brow').length")) > 0, 10000);
+    const boardRows = await ev("document.querySelectorAll('#mkBoardRows .mk-brow').length");
+    check('行业板块排行', boardRows > 0, '行数 ' + boardRows);
+    check('板块多列指标', await ev("document.querySelectorAll('#mkBoardRows .mk-brow .b5').length > 0 && document.querySelectorAll('#mkBoardRows .mk-brow .b20').length > 0 && document.querySelectorAll('#mkBoardRows .mk-brow .ba').length > 0"));
+    await waitFor(async () => (await ev("parseInt(document.querySelector('#mkRotCanvas').getAttribute('data-points')||'0',10)")) > 0, 6000);
+    check('板块轮动画布', (await ev("parseInt(document.querySelector('#mkRotCanvas').getAttribute('data-points')||'0',10)")) > 0,
+      '点数 ' + (await ev("document.querySelector('#mkRotCanvas').getAttribute('data-points')")));
+    check('轮动象限说明', (await ev("document.querySelectorAll('#mkRotSide .rot-group').length")) === 4);
+    await ev("document.querySelector('#mkRotViewTabs button[data-rot-view=\"heat\"]').click(); true");
+    await sleep(600);
+    check('板块热力图', await ev("document.querySelector('#mkRotCanvas').getAttribute('data-view') === 'heat' && parseInt(document.querySelector('#mkRotCanvas').getAttribute('data-points')||'0',10) > 0"));
+    await ev("document.querySelector('#mkRotViewTabs button[data-rot-view=\"scatter\"]').click(); true");
+    await sleep(400);
+    await ev("document.querySelector('#mkKindTabs button[data-kind=\"con\"]').click(); true");
+    await sleep(500);
+    check('概念板块切换', await ev("document.querySelector('#mkBoardTitle').textContent === '概念板块' && document.querySelectorAll('#mkBoardRows .mk-brow').length > 0"));
+    await ev("document.querySelector('#mkKindTabs button[data-kind=\"ind\"]').click(); true");
+    await sleep(400);
+    await waitFor(async () => (await ev("document.querySelectorAll('#mkTrendRead .tr-chip').length")) >= 3, 10000);
+    check('大盘趋势解读', (await ev("document.querySelectorAll('#mkTrendRead .tr-chip').length")) >= 3);
+    await waitFor(async () => parseInt(await ev("document.getElementById('mkFlowCanvas').getAttribute('data-days')||'0'"), 10) >= 5, 12000);
+    check('两市资金流向', parseInt(await ev("document.getElementById('mkFlowCanvas').getAttribute('data-days')||'0'"), 10) >= 5);
+    await waitFor(async () => (await ev("document.getElementById('mkPulseFoot').textContent")) !== '--', 8000);
+    check('情绪走势采样', (await ev("document.getElementById('mkPulseFoot').textContent")).indexOf('%') >= 0);
+    await waitFor(async () => (await ev("document.querySelectorAll('#mkPoolList .mk-prow').length")) > 0, 10000);
+    check('涨跌停池', (await ev("document.querySelectorAll('#mkPoolList .mk-prow').length")) > 0 &&
+      (await ev("document.querySelectorAll('#mkPoolStats .ps-cell').length")) >= 6);
 
     if (boardRows > 0) {
-      await ev("document.querySelector('#mkIndList .mk-brow').click(); true");
-      await sleep(1800);
-      check('板块成分股抽屉', await ev("document.getElementById('bdModal').classList.contains('show') && document.querySelectorAll('#bdList .bd-row').length > 0"));
+      await ev("document.querySelector('#mkBoardRows .mk-brow').click(); true");
+      await waitFor(async () => (await ev("document.querySelectorAll('#bdList .bd-row').length")) > 0, 9000);
+      check('板块成分股抽屉', await ev("document.getElementById('bdModal').classList.contains('show') && document.querySelectorAll('#bdList .bd-row').length > 0 && document.querySelectorAll('#bdSummary .bd-sum-item').length >= 3"));
       await ev("document.getElementById('bdClose').click(); true");
     }
 
     await ev("document.querySelector('#mainNav button[data-nav=\"stock\"]').click(); true");
+    await waitFor(async () => (await ev("document.querySelectorAll('[data-el=\"stockSectors\"] .ss-chip').length")) > 0, 6000);
+    check('个股所属板块', await ev("(function(){var b=document.querySelector('[data-el=\"stockSectors\"]'); if(!b) return false; return !!b.querySelector('.ss-label') && (b.querySelectorAll('.ss-chip').length > 0 || !!b.querySelector('.ss-empty'));})()"));
     await sleep(600);
     await ev("document.querySelector('.tab-group button[data-view=\"kline\"]').click(); true");
     await sleep(1500);

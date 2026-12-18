@@ -49,6 +49,7 @@ function init(){
   if(ui.klt !== 'day') ensureKlineData(activeSt(), ui.klt);
   tickFFlow();
   tickFund();
+  ensureStockBoards(activeSt());
   startClock();
 }
 

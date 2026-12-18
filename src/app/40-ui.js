@@ -41,6 +41,7 @@ function buildCard(st){
       '<button class="gb-toggle" data-el="gubaBtn" title="打开股吧讨论区">股吧</button>' +
       '<div class="tab-group"><button data-view="trend" class="active">分时</button><button data-view="kline">K线</button><button data-view="heat">热度</button><button data-view="chips">筹码</button></div>' +
     '</div>' +
+    '<div class="stock-sectors" data-el="stockSectors"></div>' +
     '<div class="limit-strip" data-el="limitStrip" title="明日涨跌停 = 今日收盘价 × (1 ± 涨跌幅限制)，四舍五入到分。涨跌幅限制优先由今日交易所涨停价反推，缺失时按板块规则估算。">' +
       '<div class="ls-cell up"><span class="ls-k">明日涨停</span><b data-el="tomUp">--</b><i data-el="tomUpDist">--</i></div>' +
       '<div class="ls-mid">' +
@@ -171,6 +172,15 @@ function buildCard(st){
     });
   });
   cardEls = els;
+
+  /* 所属板块条：点击打开对应板块成分股抽屉 */
+  if(els.stockSectors) els.stockSectors.addEventListener('click', function(ev){
+    var chip = ev.target.closest ? ev.target.closest('.ss-chip') : null;
+    if(!chip) return;
+    var nm = chip.getAttribute('data-board');
+    if(!nm) return;
+    if(!openBoardByName(nm)) mkShow(true);
+  });
 
   /* 五档骨架（差分更新用，只建一次） */
   buildBidsSkeleton(st);
@@ -431,6 +441,8 @@ function refreshCard(){
   renderChipToggle();
   /* 立即拉取该股票详情数据（分时/明细/资金流/财务/K线） */
   tickTrends(); tickDetails(); tickFFlow(); tickFund();
+  ensureStockBoards(st);
+  renderStockSectors(st);
   ensureSignalData(st);                        /* 日K + 周K + 分钟周期（多周期超买超卖） */
   if(ui.klt !== 'day') ensureKlineData(st, ui.klt);
   if(ui.pane === 'news') tickNews();
@@ -1021,8 +1033,48 @@ function updateAuction(st){
     e.aucPanel && (e.aucPanel.title = '今日未采集：开盘前 09:15-09:30 打开页面即可采集');
   }
 }
+/* ==================== 个股所属板块 ====================
+   东财 slist 返回该股票所属行业 / 概念 / 地域板块及实时涨跌，点击可打开对应板块成分股。 */
+function renderStockSectors(st){
+  var el = cardEls && cardEls.stockSectors;
+  if(!el) return;
+  var list = st && st.boards;
+  var html;
+  if(!list){
+    html = '<span class="ss-label">所属板块</span><span class="ss-empty">加载中…</span>';
+  } else if(!list.length){
+    html = '<span class="ss-label">所属板块</span><span class="ss-empty">暂无板块归属数据</span>';
+  } else {
+    /* 过滤 融资融券 / 沪深300 / 沪股通 等宽基与通道类归属，只保留行业与题材板块 */
+    var kept = list;
+    if(typeof MK_CON_BAD !== 'undefined'){
+      var fl = list.filter(function(b){ return !MK_CON_BAD.test(b.name); });
+      if(fl.length) kept = fl;
+    }
+    var sorted = kept.slice().sort(function(a, b){ return (b.pct || 0) - (a.pct || 0); });
+    html = '<span class="ss-label">所属板块</span>' + sorted.slice(0, 10).map(function(b){
+      return '<span class="ss-chip" data-board="' + esc(b.name) + '" title="点击查看 ' + esc(b.name) + ' 板块成分股">' +
+        esc(b.name) + ' <em class="' + clsOf(b.pct, 0) + '">' + fmtPct(b.pct) + '</em></span>';
+    }).join('') + (sorted.length > 10 ? '<span class="ss-more">+' + (sorted.length - 10) + '</span>' : '');
+  }
+  mkSetHTML(el, html);
+}
+function ensureStockBoards(st){
+  if(!st || st.boards) return;
+  var day = todayStr(), now = Date.now();
+  if(st.boardsDay === day && st.boardsAt && now - st.boardsAt < 3600000) return;
+  st.boardsDay = day; st.boardsAt = now;
+  fetchStockBoards(st.cfg.secid).then(function(list){
+    st.boards = list || [];
+    if(activeCode === st.cfg.code) markDirty('ind:' + st.cfg.code);
+  }).catch(function(){
+    st.boards = [];
+    if(activeCode === st.cfg.code) markDirty('ind:' + st.cfg.code);
+  });
+}
 function updateIndicators(st){
   updateAuction(st);
+  renderStockSectors(st);
   var q = st.quote, e = cardEls;
   if(!q) return;
   var pre = num(q.f60);
