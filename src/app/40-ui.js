@@ -120,7 +120,7 @@ function buildCard(st){
           '<div class="heat-body" data-el="chipBody"><canvas data-el="cvChip"></canvas></div>' +
         '</div>' +
       '</div>' +
-      '<div class="data-col">' +
+      '<div class="data-col" data-el="dataCol">' +
         '<div class="panel auction-panel" data-el="aucPanel"><h3><span>集合竞价</span><span class="hint" data-el="aucHint">--</span></h3>' +
           '<div class="auc-grid">' +
             '<div class="auc-cell" title="竞价成交价（即开盘价）"><i>竞价价</i><b data-el="aucPrice">--</b></div>' +
@@ -183,6 +183,7 @@ function buildCard(st){
     });
   });
   cardEls = els;
+  if(els.dataCol) els.dataCol.classList.toggle('pane-focus', ui.pane !== 'dt');
 
   /* 所属板块条：点击打开对应板块成分股抽屉 */
   if(els.stockSectors) els.stockSectors.addEventListener('click', function(ev){
@@ -336,6 +337,8 @@ function buildCard(st){
       if(ui.pane === pane) return;
       ui.pane = pane;
       el.querySelectorAll('.dt-tabs .pt-btn').forEach(function(b){ b.classList.toggle('active', b === btn); });
+      /* 提醒记录 / 资讯：右栏进入专注模式，收起上方三块面板，让明细面板占满整栏 */
+      if(els.dataCol) els.dataCol.classList.toggle('pane-focus', pane !== 'dt');
       els.details.style.display = pane === 'dt' ? '' : 'none';
       els.alertPane.classList.toggle('show', pane === 'al');
       els.newsPane.classList.toggle('show', pane === 'news');

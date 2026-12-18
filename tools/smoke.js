@@ -206,7 +206,14 @@ async function waitFor(fn, timeout, step) {
     await ev("document.querySelector('#mainNav button[data-nav=\"stock\"]').click(); true");
     await waitFor(async () => (await ev("document.querySelectorAll('[data-el=\"stockSectors\"] .ss-chip').length")) > 0, 6000);
     check('个股所属板块', await ev("(function(){var b=document.querySelector('[data-el=\"stockSectors\"]'); if(!b) return false; return !!b.querySelector('.ss-label') && (b.querySelectorAll('.ss-chip').length > 0 || !!b.querySelector('.ss-empty'));})()"));
-    await sleep(600);
+    /* 提醒记录页签：专注模式下应占满右栏、列表有足够高度 */
+    await ev("document.querySelector('.dt-tabs button[data-pane=\"al\"]').click(); true");
+    await sleep(350);
+    check('提醒记录面板可见', await ev("(function(){var l=document.querySelector('[data-el=\"alertList\"]'); var c=document.querySelector('[data-el=\"dataCol\"]'); return !!l && !!c && l.getBoundingClientRect().height >= 120 && c.classList.contains('pane-focus');})()"));
+    await ev("document.querySelector('.dt-tabs button[data-pane=\"dt\"]').click(); true");
+    await sleep(250);
+    check('切回分时成交恢复', await ev("(function(){var c=document.querySelector('[data-el=\"dataCol\"]'); return !!c && !c.classList.contains('pane-focus');})()"));
+    await sleep(400);
     await ev("document.querySelector('.tab-group button[data-view=\"kline\"]').click(); true");
     await sleep(1500);
     check('K线副图切换', await ev("document.querySelectorAll('.sub2-tabs button').length >= 8"));
