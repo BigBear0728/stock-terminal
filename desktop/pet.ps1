@@ -8,22 +8,12 @@
   [string]$Shot = '',
   [switch]$AutoOpenSettings,
   [switch]$AutoSaveSettings,
-  [int]$SettingsTab = 0
+  [int]$SettingsTab = 0,
+  [switch]$ForceOffHours
 )
 
-# ==================== 盯盘桌宠（Windows 独立桌面小工具） ====================
-# 运行环境：Windows PowerShell 5.1（系统自带，无需安装任何依赖）
-# 玩法：双击「启动桌宠.bat」；拖动移动，点击说话；右键菜单 / 托盘图标 / 全局快捷键 可打开设置、刷新、隐藏、退出
-# 数据目录：%LOCALAPPDATA%\DingPaiTai（可用 -DataDir 指定）
-#   settings.json   界面参数：刷新间隔、指数、提醒开关与阈值、快捷键、开机自启
-#   account.json    本机账户：账户名、自选（代码 / 名称 / 到价上下限）、持仓（数量 / 成本）
-#   state.json      窗口位置与收起状态
-#   cache\pet-data.json  行情缓存（数据子进程写、界面读）
-# 架构：本脚本承担三个角色
-#   1) -FetchLoop 拉数据模式：隐藏子进程循环拉取腾讯行情 + 东财涨跌分布 / 涨跌停，写入缓存 JSON
-#   2) -BridgeLoop 账户桥接模式：监听本机 127.0.0.1:17321，接收盯盘台页面推送的当前账户，合并进 account.json（保留到价设置）
-#   3) 默认 UI 模式：WPF 透明置顶窗口 + 设置窗口 + 托盘图标 + 全局快捷键
-# ====================
+# 盯盘桌宠 · 数据目录默认 %LOCALAPPDATA%\DingPaiTai
+# 三个运行角色：-FetchLoop 拉行情 / -BridgeLoop 接收平台账户 / 默认 UI
 
 $script:RootDir = $PSScriptRoot
 if(-not $script:RootDir){ $script:RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -34,6 +24,7 @@ $script:settingsPath = Join-Path $script:DataDir 'settings.json'
 $script:accountPath = Join-Path $script:DataDir 'account.json'
 $script:statePath = Join-Path $script:DataDir 'state.json'
 $script:refreshFlag = Join-Path $script:DataDir 'refresh.flag'
+$script:activateFlag = Join-Path $script:DataDir 'activate.flag'
 $script:logPath = Join-Path $script:DataDir 'logs\pet.log'
 
 # 让 TLS 1.2 可用（老系统默认可能没有）
@@ -41,7 +32,15 @@ try {
   [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
 } catch {}
 
-# ==================== 杂项工具 ====================
+function Test-IsTradingTime {
+  if($ForceOffHours){ return $false }
+  $now = Get-Date
+  if($now.DayOfWeek -eq [DayOfWeek]::Saturday -or $now.DayOfWeek -eq [DayOfWeek]::Sunday){ return $false }
+  $mins = $now.Hour * 60 + $now.Minute
+  if($mins -lt 555 -or ($mins -gt 695 -and $mins -lt 780) -or $mins -gt 905){ return $false }
+  return $true
+}
+
 function Write-PetLog([string]$msg){
   try {
     $dir = Split-Path -Parent $script:logPath
@@ -95,6 +94,7 @@ function Get-DefaultSettings {
     alerts = @{ price = $true; limit = $true; swing = $true; breadth = $true }
     hotkeys = @{ togglePet = 'Ctrl+Alt+D'; togglePanel = 'Ctrl+Alt+H'; refresh = 'Ctrl+Alt+F5'; settings = 'Ctrl+Alt+S'; openApp = 'Ctrl+Alt+W' }
     autoStart = $false
+    autoHide = $true
     indexes = @(
       @{ code = 'sh000001'; name = '上证' },
       @{ code = 'sz399001'; name = '深证' },
@@ -137,6 +137,7 @@ function Read-SettingsFile([string]$path){
       }
     }
     if($null -ne $j.autoStart){ $def.autoStart = [bool]$j.autoStart }
+    if($null -ne $j.autoHide){ $def.autoHide = [bool]$j.autoHide }
     if($j.indexes){
       $list = @()
       foreach($ix in @($j.indexes)){
@@ -171,6 +172,7 @@ function Write-SettingsFile([string]$path, $cfg){
         openApp = [string]$cfg.hotkeys.openApp
       }
       autoStart = [bool]$cfg.autoStart
+      autoHide = [bool]$cfg.autoHide
       indexes = @($cfg.indexes)
     }
     $json = ConvertTo-Json -InputObject $out -Depth 8
@@ -831,7 +833,10 @@ public static class HotkeyNative {
 $script:mutex = New-Object System.Threading.Mutex($false, 'Global\DingPaiTaiPetWidget')
 $gotMutex = $false
 try { $gotMutex = $script:mutex.WaitOne(0, $false) } catch { $gotMutex = $false }
-if(-not $gotMutex){ exit 0 }
+if(-not $gotMutex){
+  try { [IO.File]::WriteAllText($script:activateFlag, (Get-Date).ToString('o')) } catch {}
+  exit 0
+}
 
 Write-PetLog 'ui start'
 
@@ -947,6 +952,19 @@ $xaml = @'
           </Grid>
         </StackPanel>
       </Border>
+
+      <Border x:Name="PlatformSwitch" HorizontalAlignment="Center" Margin="0,7,0,0" Padding="11,5,8,5" CornerRadius="13"
+              Background="#F2FFFFFF" BorderBrush="#1A94A3B8" BorderThickness="1" Cursor="Hand" ToolTip="打开盯盘台">
+        <Border.Effect>
+          <DropShadowEffect BlurRadius="10" ShadowDepth="1" Direction="270" Opacity="0.10" Color="#0F172A"/>
+        </Border.Effect>
+        <StackPanel Orientation="Horizontal">
+          <TextBlock Text="盯盘台" FontSize="10.5" FontWeight="SemiBold" Foreground="#475569" VerticalAlignment="Center"/>
+          <Border x:Name="PlatformTrack" Width="30" Height="16" CornerRadius="8" Background="#CBD5E1" Margin="8,0,0,0">
+            <Ellipse x:Name="PlatformKnob" Width="12" Height="12" Fill="#FFFFFF" HorizontalAlignment="Left" Margin="2,0,0,0"/>
+          </Border>
+        </StackPanel>
+      </Border>
     </StackPanel>
   </Grid>
 </Window>
@@ -1021,6 +1039,8 @@ $script:placed = $false
 $script:fetcher = $null
 $script:bridge = $null
 $script:hidden = $false
+$script:offHourHidden = $false
+$script:offHourOverride = $false
 $script:hwnd = [IntPtr]::Zero
 $script:hwndSource = $null
 $script:hwndHook = $null
@@ -1154,16 +1174,13 @@ function Update-WatchHeader {
     if($user){ $title = '自选 / 持仓 · ' + $user }
     Set-Text $script:els['WatchTitle'] $title
     if($script:els['WatchTitle']){
-      $tip = '本机自选 / 持仓'
-      if([string]$script:acct.source -eq 'platform'){
-        $tip = '已同步盯盘台账户'
-        if($user){ $tip += '：' + $user }
-      }
+      $tip = '本机自选'
+      if([string]$script:acct.source -eq 'platform'){ $tip = '平台同步' }
       try {
         $ms = [long]$script:acct.updatedAt
         if($ms -gt 0){ $tip += ' · ' + [DateTimeOffset]::FromUnixTimeMilliseconds($ms).LocalDateTime.ToString('HH:mm') }
       } catch {}
-      $script:els['WatchTitle'].ToolTip = $tip + ' · 右键「设置」可修改'
+      $script:els['WatchTitle'].ToolTip = $tip
     }
   } catch {}
 }
@@ -1192,9 +1209,9 @@ function Apply-AccountData($acct, [switch]$Silent){
   $switched = ($user -ne $prevUser) -or ($src -ne $prevSrc)
   if($src -eq 'platform' -and ((!$script:acctAnnounced) -or $switched)){
     $script:acctAnnounced = $true
-    $msg = '已同步盯盘台账户的自选 / 持仓'
-    if($user){ $msg = '已同步账户「' + $user + '」的自选 / 持仓' }
-    Show-Bubble $msg 3.5 -Calm
+    $msg = '已同步平台账户'
+    if($user){ $msg = '已同步账户「' + $user + '」' }
+    Show-Bubble $msg 3 -Calm
   }
 }
 
@@ -1385,10 +1402,7 @@ function Update-Sentiment($data){
 }
 
 function Get-BaseMood($data){
-  $now = Get-Date
-  if($now.DayOfWeek -eq [DayOfWeek]::Saturday -or $now.DayOfWeek -eq [DayOfWeek]::Sunday){ return 'sleep' }
-  $mins = $now.Hour * 60 + $now.Minute
-  if($mins -lt 555 -or ($mins -gt 695 -and $mins -lt 780) -or $mins -gt 905){ return 'sleep' }
+  if(-not (Test-IsTradingTime)){ return 'sleep' }
   $sum = 0.0
   $cnt = 0
   foreach($i in @($data.indexes)){
@@ -1550,16 +1564,12 @@ function Check-Alerts($data){
 }
 
 function Test-IsSleeping {
-  $now = Get-Date
-  if($now.DayOfWeek -eq [DayOfWeek]::Saturday -or $now.DayOfWeek -eq [DayOfWeek]::Sunday){ return $true }
-  $mins = $now.Hour * 60 + $now.Minute
-  if($mins -lt 555 -or ($mins -gt 695 -and $mins -lt 780) -or $mins -gt 905){ return $true }
-  return $false
+  return (-not (Test-IsTradingTime))
 }
 
 function Show-Summary {
   $data = $script:lastData
-  if(-not $data){ Show-Bubble '行情加载中，稍等一下…' 4 -Calm; return }
+  if(-not $data){ Show-Bubble '行情加载中' 4 -Calm; return }
   $lines = @()
   $idx = @($data.indexes)
   if($idx.Count -gt 0){
@@ -1590,7 +1600,21 @@ function Show-Summary {
 # ==================== 主循环（UI 定时器） ====================
 function Tick-All {
   $now = Get-Date
-  # 0) 账户同步文件（盯盘台页面推送）
+  # 0) 再次打开应用 → 唤出桌宠
+  try {
+    if(Test-Path $script:activateFlag){
+      try { Remove-Item $script:activateFlag -Force -ErrorAction SilentlyContinue } catch {}
+      if($script:hidden -or $script:offHourHidden){
+        Show-PetWindow
+        Write-PetLog 'activate: shown'
+      } else {
+        try { $script:win.Activate() } catch {}
+        Write-PetLog 'activate: focused'
+      }
+    }
+  } catch {}
+  Update-TradingVisibility
+  # 账户同步文件
   Load-AccountFile
   # 1) 读取数据文件
   try {
@@ -1824,6 +1848,8 @@ function Update-MenuLabels {
 function Show-PetWindow {
   try {
     $script:hidden = $false
+    $script:offHourHidden = $false
+    if($script:cfg.autoHide -and -not (Test-IsTradingTime)){ $script:offHourOverride = $true }
     $script:win.Show()
     $script:win.Topmost = $true
     $script:win.Activate()
@@ -1831,18 +1857,84 @@ function Show-PetWindow {
   Write-PetLog 'pet shown'
 }
 function Hide-PetWindow {
-  try { $script:hidden = $true; $script:win.Hide() } catch {}
+  try {
+    $script:hidden = $true
+    $script:offHourHidden = $false
+    $script:offHourOverride = $false
+    $script:win.Hide()
+  } catch {}
   Write-PetLog 'pet hidden'
 }
 function Toggle-PetVisibility {
-  if($script:hidden){ Show-PetWindow } else { Hide-PetWindow }
+  if($script:hidden -or $script:offHourHidden){ Show-PetWindow } else { Hide-PetWindow }
+}
+
+function Update-TradingVisibility {
+  try {
+    if(-not $script:cfg.autoHide){
+      if($script:offHourHidden){
+        $script:offHourHidden = $false
+        if(-not $script:hidden){
+          $script:win.Show()
+          $script:win.Topmost = $true
+          Write-PetLog 'off-hours shown'
+        }
+      }
+      return
+    }
+    if(-not (Test-IsTradingTime)){
+      if(-not $script:offHourHidden -and -not $script:hidden -and -not $script:offHourOverride){
+        $script:offHourHidden = $true
+        try { $script:win.Hide() } catch {}
+        Write-PetLog 'off-hours hidden'
+      }
+    } else {
+      $script:offHourOverride = $false
+      if($script:offHourHidden){
+        $script:offHourHidden = $false
+        if(-not $script:hidden){
+          try { $script:win.Show(); $script:win.Topmost = $true } catch {}
+          Write-PetLog 'off-hours shown'
+        }
+      }
+    }
+  } catch {}
+}
+
+function Get-PlatformPath {
+  $p = Join-Path $script:RootDir 'index.html'
+  if(Test-Path $p){ return $p }
+  $p = Join-Path (Split-Path -Parent $script:RootDir) 'index.html'
+  if(Test-Path $p){ return $p }
+  return ''
 }
 
 function Open-PlatformPage {
   try {
-    $p = Join-Path (Split-Path -Parent $script:RootDir) 'index.html'
-    if(Test-Path $p){ Start-Process $p }
-    else { Show-Bubble '没有找到 index.html' 3 -Calm }
+    $p = Get-PlatformPath
+    if($p){ Start-Process -FilePath $p }
+    else { Show-Bubble '找不到平台页面' 3 -Calm }
+  } catch {}
+}
+
+function Flash-PlatformSwitch {
+  try {
+    $knob = $script:win.FindName('PlatformKnob')
+    $track = $script:win.FindName('PlatformTrack')
+    if($knob){ $knob.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Right }
+    if($track){ $track.Background = New-Brush '#2563EB' }
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds(900)
+    $t.Add_Tick({
+      $t.Stop()
+      try {
+        $k = $script:win.FindName('PlatformKnob')
+        $tr = $script:win.FindName('PlatformTrack')
+        if($k){ $k.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Left }
+        if($tr){ $tr.Background = New-Brush '#CBD5E1' }
+      } catch {}
+    })
+    $t.Start()
   } catch {}
 }
 
@@ -1921,8 +2013,13 @@ function Test-AutoStart {
 function Set-AutoStart([bool]$on){
   try {
     if($on){
-      $scriptFile = Join-Path $script:RootDir 'pet.ps1'
-      $cmd = 'powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $scriptFile + '"'
+      $exe = Join-Path $script:RootDir 'DingPaiTaiPet.exe'
+      if(Test-Path $exe){
+        $cmd = '"' + $exe + '"'
+      } else {
+        $scriptFile = Join-Path $script:RootDir 'pet.ps1'
+        $cmd = 'powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $scriptFile + '"'
+      }
       Set-ItemProperty -Path $script:autoStartKey -Name $script:autoStartName -Value $cmd -ErrorAction Stop
     } else {
       Remove-ItemProperty -Path $script:autoStartKey -Name $script:autoStartName -ErrorAction SilentlyContinue
@@ -2034,7 +2131,7 @@ $script:settingsXaml = @'
           <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,8">
             <TextBlock Text="账户名" VerticalAlignment="Center" Foreground="#475569" FontSize="12" Margin="0,0,8,0"/>
             <TextBox x:Name="SetAccountUser" Width="160"/>
-            <TextBlock Text="（显示在桌宠标题，可自拟）" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11" Margin="8,0,0,0"/>
+            <TextBlock Text="显示在标题" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11" Margin="8,0,0,0"/>
           </StackPanel>
           <Grid Grid.Row="1" Margin="9,0,23,4">
             <Grid.ColumnDefinitions>
@@ -2063,7 +2160,7 @@ $script:settingsXaml = @'
             <TextBlock x:Name="SetAddHint" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11" Margin="8,0,0,0"/>
           </StackPanel>
           <TextBlock Grid.Row="4" Margin="0,10,0,0" TextWrapping="Wrap" Foreground="#94A3B8" FontSize="11"
-                     Text="数量与成本填了才会显示浮动盈亏；到价上限 / 下限填 0 表示不启用。保存后本机立即生效，无需打开平台；之后打开并登录盯盘台时，会用平台账户的自选 / 持仓覆盖这里的列表（到价上限 / 下限按代码保留）。"/>
+                     Text="填了数量和成本才显示盈亏；到价为 0 表示不跟踪。平台登录时会用平台的自选 / 持仓覆盖此列表，到价保留。"/>
         </Grid>
       </TabItem>
       <TabItem Header="提醒">
@@ -2071,7 +2168,7 @@ $script:settingsXaml = @'
           <Border Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14,10">
             <StackPanel>
               <CheckBox x:Name="SetAlertPrice" Content="到价提醒（上表里的到价上限 / 下限）" Margin="0,4"/>
-              <CheckBox x:Name="SetAlertLimit" Content="涨跌停提醒（封板 / 跌停）" Margin="0,4"/>
+              <CheckBox x:Name="SetAlertLimit" Content="涨跌停提醒" Margin="0,4"/>
               <CheckBox x:Name="SetAlertSwing" Content="3 分钟急拉 / 急跌提醒" Margin="0,4"/>
               <CheckBox x:Name="SetAlertBreadth" Content="两市普涨 / 普跌提醒" Margin="0,4"/>
             </StackPanel>
@@ -2082,7 +2179,7 @@ $script:settingsXaml = @'
             <TextBlock Text="默认 2.0；填 0 关闭急拉急跌提醒" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11" Margin="8,0,0,0"/>
           </StackPanel>
           <TextBlock Margin="0,12,0,0" TextWrapping="Wrap" Foreground="#94A3B8" FontSize="11"
-                     Text="气泡会自动排队播放；同一提醒有冷却时间（到价 30 分钟、涨跌停 60 分钟、急拉急跌 15 分钟、普涨普跌 30 分钟）。非交易时段不触发提醒，桌宠自动休眠。"/>
+                     Text="冷却：到价 30 分钟，涨跌停 60 分钟，急拉急跌 15 分钟，普涨普跌 30 分钟。非交易时段不提醒。"/>
         </StackPanel>
       </TabItem>
       <TabItem Header="刷新与指数">
@@ -2104,7 +2201,7 @@ $script:settingsXaml = @'
             </StackPanel>
           </Border>
           <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" Foreground="#94A3B8" FontSize="11"
-                     Text="指数代码格式如 sh000001（上证）、sz399001（深证）、sz399006（创业板）、sh000300（沪深300）；留空的行会被忽略。"/>
+                     Text="代码示例：sh000001 上证、sz399001 深证、sz399006 创业板、sh000300 沪深300。留空忽略。"/>
         </StackPanel>
       </TabItem>
       <TabItem Header="快捷键与其他">
@@ -2121,32 +2218,33 @@ $script:settingsXaml = @'
               </Grid.RowDefinitions>
               <TextBlock Grid.Row="0" Grid.Column="0" Text="显示 / 隐藏桌宠" VerticalAlignment="Center" Foreground="#475569" Margin="0,4"/>
               <TextBox Grid.Row="0" Grid.Column="1" x:Name="SetHkTogglePet" Margin="0,4,10,4"/>
-              <TextBlock Grid.Row="0" Grid.Column="2" Text="隐藏后可从托盘图标恢复" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11"/>
+              <TextBlock Grid.Row="0" Grid.Column="2" Text="托盘可恢复" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11"/>
               <TextBlock Grid.Row="1" Grid.Column="0" Text="收起 / 展开行情" VerticalAlignment="Center" Foreground="#475569" Margin="0,4"/>
               <TextBox Grid.Row="1" Grid.Column="1" x:Name="SetHkTogglePanel" Margin="0,4,10,4"/>
-              <TextBlock Grid.Row="1" Grid.Column="2" Text="只留小猫，不显示行情卡片" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11"/>
+              <TextBlock Grid.Row="1" Grid.Column="2" Text="只显示小猫" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11"/>
               <TextBlock Grid.Row="2" Grid.Column="0" Text="立即刷新行情" VerticalAlignment="Center" Foreground="#475569" Margin="0,4"/>
               <TextBox Grid.Row="2" Grid.Column="1" x:Name="SetHkRefresh" Margin="0,4,10,4"/>
-              <TextBlock Grid.Row="2" Grid.Column="2" Text="让数据子进程马上拉一次" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11"/>
+              <TextBlock Grid.Row="2" Grid.Column="2" Text="立即拉取最新行情" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11"/>
               <TextBlock Grid.Row="3" Grid.Column="0" Text="打开设置" VerticalAlignment="Center" Foreground="#475569" Margin="0,4"/>
               <TextBox Grid.Row="3" Grid.Column="1" x:Name="SetHkSettings" Margin="0,4,10,4"/>
-              <TextBlock Grid.Row="3" Grid.Column="2" Text="随时打开本窗口" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11"/>
+              <TextBlock Grid.Row="3" Grid.Column="2" Text="打开本窗口" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11"/>
               <TextBlock Grid.Row="4" Grid.Column="0" Text="打开盯盘台" VerticalAlignment="Center" Foreground="#475569" Margin="0,4"/>
               <TextBox Grid.Row="4" Grid.Column="1" x:Name="SetHkOpenApp" Margin="0,4,10,4"/>
-              <TextBlock Grid.Row="4" Grid.Column="2" Text="用默认浏览器打开 index.html" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11"/>
+              <TextBlock Grid.Row="4" Grid.Column="2" Text="浏览器打开平台" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11"/>
             </Grid>
           </Border>
           <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
-            <CheckBox x:Name="SetAutoStart" Content="开机自动启动桌宠"/>
-            <TextBlock x:Name="SetHotkeyHint" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11" Margin="12,0,0,0"/>
+            <CheckBox x:Name="SetAutoStart" Content="开机自动启动"/>
+            <CheckBox x:Name="SetAutoHide" Content="非交易时段自动隐藏" Margin="18,0,0,0" ToolTip="周末与 9:15-11:35、13:00-15:05 以外自动隐藏"/>
           </StackPanel>
-          <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+          <TextBlock x:Name="SetHotkeyHint" Margin="0,8,0,0" Foreground="#94A3B8" FontSize="11"/>
+          <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
             <Button x:Name="SetOpenDir" Content="打开数据目录" Margin="0"/>
             <Button x:Name="SetResetDefault" Content="恢复默认配置"/>
           </StackPanel>
           <TextBlock x:Name="SetDataPath" Margin="0,10,0,0" Foreground="#94A3B8" FontSize="11" TextTrimming="CharacterEllipsis"/>
-          <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" Foreground="#94A3B8" FontSize="11"
-                     Text="快捷键格式：Ctrl / Alt / Shift / Win + 按键，例如 Ctrl+Alt+H；需要至少一个修饰键，全局生效。保存后立即重新注册；某项注册失败通常是被其他软件占用，换一个组合即可。"/>
+          <TextBlock Margin="0,8,0,0" TextWrapping="Wrap" Foreground="#94A3B8" FontSize="11"
+                     Text="格式：Ctrl / Alt / Shift / Win + 按键（至少一个修饰键）。被其他软件占用时换一个组合。"/>
         </StackPanel>
       </TabItem>
     </TabControl>
@@ -2350,8 +2448,9 @@ function Populate-SettingsUI {
   $acct = $script:acct
   $cfg = $script:cfg
   $user = ([string]$acct.user).Trim()
-  $syncLine = '本机数据目录：' + $script:DataDir
-  if($user){ $syncLine = '当前账户：' + $user + ' · 本机数据目录：' + $script:DataDir }
+  $syncLine = '本机账户'
+  if($user){ $syncLine = '账户：' + $user }
+  if([string]$acct.source -eq 'platform'){ $syncLine += ' · 平台同步' }
   if($e['SetSyncLine']){ $e['SetSyncLine'].Text = $syncLine }
   if($e['SetAccountUser']){ $e['SetAccountUser'].Text = $user }
   if($e['SetWatchRows']){ $e['SetWatchRows'].Children.Clear() }
@@ -2397,10 +2496,11 @@ function Populate-SettingsUI {
   if($e['SetHkSettings']){ $e['SetHkSettings'].Text = [string]$cfg.hotkeys.settings }
   if($e['SetHkOpenApp']){ $e['SetHkOpenApp'].Text = [string]$cfg.hotkeys.openApp }
   if($e['SetAutoStart']){ $e['SetAutoStart'].IsChecked = [bool]$cfg.autoStart }
+  if($e['SetAutoHide']){ $e['SetAutoHide'].IsChecked = [bool]$cfg.autoHide }
   if($e['SetDataPath']){ $e['SetDataPath'].Text = ('数据目录：' + $script:DataDir) }
   if($e['SetHotkeyHint']){
     $okCount = @($script:hotkeyRegistered.Keys).Count
-    $e['SetHotkeyHint'].Text = ('当前已生效 ' + $okCount + ' / 5 个全局快捷键')
+    $e['SetHotkeyHint'].Text = ('已生效 ' + $okCount + ' / 5')
   }
   if($e['SetMsg']){ $e['SetMsg'].Text = '' }
 }
@@ -2421,7 +2521,7 @@ function Reset-SettingsDefault {
     Register-AllHotkeys
     [void](Set-AutoStart ([bool]$script:cfg.autoStart))
     Populate-SettingsUI
-    Show-SetMsg '已恢复默认配置并生效'
+    Show-SetMsg '已恢复默认'
     Write-PetLog 'settings reset default'
   } catch {}
 }
@@ -2499,6 +2599,7 @@ function Save-SettingsFromUI {
       }
       hotkeys = $hk
       autoStart = [bool]$e['SetAutoStart'].IsChecked
+      autoHide = [bool]$e['SetAutoHide'].IsChecked
       indexes = $idx
     }
     $now = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
@@ -2516,10 +2617,11 @@ function Save-SettingsFromUI {
     if($script:lastData){ Apply-Data $script:lastData }
     Register-AllHotkeys
     $autoOk = Set-AutoStart ([bool]$script:cfg.autoStart)
-    if(-not $autoOk){ Show-SetMsg '设置已保存，但写入开机自启注册表失败' -Err; Write-PetLog 'autostart failed'; return }
+    if(-not $autoOk){ Show-SetMsg '开机自启设置失败' -Err; Write-PetLog 'autostart failed'; return }
+    Update-TradingVisibility
     Write-PetLog ('settings saved: interval={0} watch={1} holdings={2}' -f $script:cfg.interval, @($wl).Count, @($hold.Keys).Count)
     try { $script:setWin.Close() } catch {}
-    Show-Bubble '设置已保存' 2.5 -Calm
+    Show-Bubble '已保存' 2 -Calm
   } catch {
     Show-SetMsg ('保存失败：' + $_.Exception.Message) -Err
     Write-PetLog ('settings save error: ' + $_.Exception.Message)
@@ -2537,7 +2639,7 @@ function Open-Settings {
     $x = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml]$script:settingsXaml)))
     $script:setWin = $x
     $script:setEls = @{}
-    foreach($n in @('SetSyncLine','SetAccountUser','SetWatchRows','SetAddCode','SetAddBtn','SetAddHint','SetAlertPrice','SetAlertLimit','SetAlertSwing','SetAlertBreadth','SetAlertPct','SetInterval','SetSentEvery','SetIdxRows','SetHkTogglePet','SetHkTogglePanel','SetHkRefresh','SetHkSettings','SetHkOpenApp','SetAutoStart','SetHotkeyHint','SetOpenDir','SetResetDefault','SetDataPath','SetMsg','SetCancel','SetSave')){
+    foreach($n in @('SetSyncLine','SetAccountUser','SetWatchRows','SetAddCode','SetAddBtn','SetAddHint','SetAlertPrice','SetAlertLimit','SetAlertSwing','SetAlertBreadth','SetAlertPct','SetInterval','SetSentEvery','SetIdxRows','SetHkTogglePet','SetHkTogglePanel','SetHkRefresh','SetHkSettings','SetHkOpenApp','SetAutoStart','SetAutoHide','SetHotkeyHint','SetOpenDir','SetResetDefault','SetDataPath','SetMsg','SetCancel','SetSave')){
       try { $script:setEls[$n] = $x.FindName($n) } catch { $script:setEls[$n] = $null }
     }
     $script:settingsOpen = $true
@@ -2581,6 +2683,19 @@ Update-WatchHeader
 Apply-Face
 Initialize-Tray
 
+# 平台开关
+$pSwitch = $script:win.FindName('PlatformSwitch')
+if($pSwitch){
+  $pSwitch.Add_MouseLeftButtonDown({ param($s, $e); $e.Handled = $true })
+  $pSwitch.Add_MouseLeftButtonUp({
+    param($s, $e)
+    $e.Handled = $true
+    Flash-PlatformSwitch
+    Open-PlatformPage
+    Write-PetLog 'platform opened'
+  })
+}
+
 # 左键：拖动或点击（未移动则说话）
 $script:win.Add_MouseLeftButtonDown({
   param($s, $e)
@@ -2607,6 +2722,11 @@ $script:win.Add_Loaded({
     $script:anchorBottom = $true
     Start-Breathe
     if($script:hwnd -eq [IntPtr]::Zero){ Initialize-Hotkeys }
+    if($script:cfg.autoHide -and -not (Test-IsTradingTime) -and -not $AutoOpenSettings){
+      $script:offHourHidden = $true
+      try { $script:win.Hide() } catch {}
+      Write-PetLog 'off-hours hidden'
+    }
   } catch {}
 })
 

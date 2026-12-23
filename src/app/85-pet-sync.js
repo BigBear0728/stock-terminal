@@ -1,8 +1,4 @@
-/* ==================== 桌面桌宠同步 ====================
-   平台账户是本机浏览器里的本地账户，桌宠是独立进程，无法直接读取浏览器存储。
-   页面登录后，这里把当前账户的自选 / 持仓 / 现金推送给本机桌宠
-   （POST http://127.0.0.1:17321/sync，仅回环地址，不出本机）。
-   桌宠未启动时静默失败，不影响页面任何功能；桌宠启动后自动补推。 */
+/* 桌宠同步：登录后把当前账户自选 / 持仓推给本机桌宠（127.0.0.1:17321），失败静默 */
 var PET_SYNC_URL = 'http://127.0.0.1:17321/sync';
 var petSync = { online:false, lastOkAt:0, lastTryAt:0, lastSig:'', sending:false, timer:0 };
 
@@ -38,10 +34,10 @@ function petSyncHint(){
   var el = document.getElementById('petSyncHint');
   if(!el) return;
   if(petSync.online){
-    el.textContent = '桌面桌宠：已同步 ' + clockStr(new Date(petSync.lastOkAt));
+    el.textContent = '桌宠：已同步 ' + clockStr(new Date(petSync.lastOkAt));
     el.classList.add('on');
   } else {
-    el.textContent = '桌面桌宠：未检测到 · 启动后自动同步';
+    el.textContent = '桌宠：未连接';
     el.classList.remove('on');
   }
 }
