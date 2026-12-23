@@ -2,14 +2,23 @@
 
 > 发布约定：每个版本都在本文件写明完整更新说明，并通过 `tools/release-notes.js` 同步到 GitHub Release。
 
-## 未发布（dev）
+## v2.1.3 — 2026-12-23
 
-### 安装器自定义安装位置与开机自启选择
+安装器支持自定义安装位置与开机自启选择。
 
-- 双击 `desktop/安装桌宠.bat` 改为弹出图形安装界面：可修改安装位置（默认沿用上次安装目录，支持「浏览…」选择文件夹）并勾选 / 取消「开机自动启动桌宠」
-- 安装完成后显示安装位置与开机自启状态；取消开机自启会移除 `HKCU Run` 启动项并把设置文件 `autoStart` 置为关闭，之后可在桌宠设置中随时重新开启
+### 安装器
+
+- 双击 `desktop/安装桌宠.bat` 改为弹出图形安装界面：可修改安装位置（默认沿用上次安装目录或 `%LOCALAPPDATA%\Programs\DingPaiTai`，支持「浏览…」选择文件夹）并勾选 / 取消「开机自动启动桌宠」
+- 安装完成后显示安装位置与开机自启状态；取消开机自启会移除 `HKCU Run` 启动项并把设置文件 `autoStart` 置为关闭，之后可在桌宠设置「快捷键与其他」中随时重新开启
 - 保留命令行参数：`-InstallDir`、`-NoAutoStart`、`-NoLaunch`、`-SkipShortcuts`、`-SkipRegistry`、`-SkipAutoStart`
 - 修复安装 / 卸载结束旧进程时可能误伤命令行含 `pet.ps1` 字样的其他 PowerShell 进程，改为匹配实际 `-File` 启动参数
+
+### 验证
+
+- 安装界面截图核对通过
+- 自定义目录安装：启动器、`pet.ps1`、`uninstall.ps1`、`index.html`、`icon.ico` 均写入指定目录
+- 开机自启开关：关闭后 Run 项移除且 `settings.autoStart=false`；开启后 Run 指向自定义目录启动器且 `settings.autoStart=true`
+- 安装后的启动器可启动桌宠；测试改动的注册表与设置已恢复
 
 ## v2.1.2 — 2026-12-23
 
