@@ -15,7 +15,8 @@
   [string]$AutoLoginPass = '',
   [string]$AutoRegisterUser = '',
   [string]$AutoRegisterPass = '',
-  [switch]$AutoLogout
+  [switch]$AutoLogout,
+  [string]$TestAlert = ''
 )
 
 # 盯盘桌宠 · 数据目录默认 %LOCALAPPDATA%\DingPaiTai
@@ -896,6 +897,15 @@ function Run-FetchLoop {
   $lastSentAt = [DateTime]::MinValue
   $breadth = $null
   $limits = $null
+  try {
+    if(Test-Path $DataFile){
+      $oldData = ConvertFrom-Json ([IO.File]::ReadAllText($DataFile, [System.Text.Encoding]::UTF8))
+      if($oldData -and $oldData.at -and ([DateTimeOffset]::Now.ToUnixTimeMilliseconds() - [long]$oldData.at) -lt 120000){
+        if($oldData.breadth){ $breadth = $oldData.breadth }
+        if($oldData.limits){ $limits = $oldData.limits }
+      }
+    }
+  } catch {}
   while($true){
     $started = Get-Date
     if($RefreshFlag -and (Test-Path $RefreshFlag)){
@@ -1059,7 +1069,7 @@ Write-PetLog 'ui start'
 $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="盯盘桌宠" Width="300" SizeToContent="Height"
+        Title="盯盘桌宠" Width="316" SizeToContent="Height"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowInTaskbar="False" ResizeMode="NoResize"
         FontFamily="Microsoft YaHei UI" TextOptions.TextFormattingMode="Display">
@@ -1081,11 +1091,22 @@ $xaml = @'
   <Grid Margin="12,10,12,12">
     <StackPanel>
       <Border x:Name="Bubble" Visibility="Collapsed" Background="#FFFFFF" CornerRadius="14"
-              Padding="11,8" Margin="2,0,2,5" HorizontalAlignment="Center" MaxWidth="276">
+              Margin="2,0,2,6" HorizontalAlignment="Center" MaxWidth="292" BorderBrush="#1A94A3B8" BorderThickness="1">
         <Border.Effect>
           <DropShadowEffect BlurRadius="16" ShadowDepth="2" Direction="270" Opacity="0.16" Color="#0F172A"/>
         </Border.Effect>
-        <TextBlock x:Name="BubbleText" Foreground="#233044" FontSize="12" TextWrapping="Wrap" LineHeight="18"/>
+        <Grid>
+          <Border x:Name="BubbleAccent" Width="4" HorizontalAlignment="Left" CornerRadius="13,0,0,13" Background="#2563EB"/>
+          <StackPanel Margin="13,8,12,8">
+            <StackPanel x:Name="BubbleHead" Orientation="Horizontal" Margin="0,0,0,2">
+              <Border x:Name="BubbleTagBg" Visibility="Collapsed" CornerRadius="5" Padding="5,1,5,1" Background="#EEF4FF" Margin="0,0,6,0" VerticalAlignment="Center">
+                <TextBlock x:Name="BubbleTag" Text="" FontSize="9" FontWeight="Bold" Foreground="#2563EB"/>
+              </Border>
+              <TextBlock x:Name="BubbleTitle" Text="" FontSize="11.5" FontWeight="SemiBold" Foreground="#334155" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+            </StackPanel>
+            <TextBlock x:Name="BubbleText" Foreground="#1F2937" FontSize="11.5" TextWrapping="Wrap" LineHeight="17"/>
+          </StackPanel>
+        </Grid>
       </Border>
 
       <Grid x:Name="PetRoot" Width="176" Height="142" HorizontalAlignment="Center" Background="Transparent" Cursor="Hand"
@@ -1137,6 +1158,8 @@ $xaml = @'
           <Ellipse x:Name="MouthO" Visibility="Collapsed" Canvas.Left="83" Canvas.Top="76" Width="10" Height="10" Stroke="#7A4A22" StrokeThickness="2.2" Fill="#FFE8C4"/>
 
           <Path x:Name="Sweat" Visibility="Collapsed" Data="M 142,34 C 147,42 147,47 142,48 C 137,47 137,42 142,34 Z" Fill="#7CC7F5" Opacity="0.9"/>
+          <Path x:Name="SparkL" Visibility="Collapsed" Data="M 20,42 L 23,48 L 29,51 L 23,54 L 20,60 L 17,54 L 11,51 L 17,48 Z" Fill="#FFB020"/>
+          <Path x:Name="SparkR" Visibility="Collapsed" Data="M 156,38 L 158.5,43 L 163.5,45.5 L 158.5,48 L 156,53 L 153.5,48 L 148.5,45.5 L 153.5,43 Z" Fill="#FF7A59"/>
           <TextBlock x:Name="Zzz" Visibility="Collapsed" Canvas.Left="132" Canvas.Top="6" Text="z z" FontSize="13" FontWeight="Bold" Foreground="#B08968" Opacity="0.85"/>
         </Canvas>
       </Grid>
@@ -1147,26 +1170,45 @@ $xaml = @'
         </Border.Effect>
         <StackPanel>
           <Grid Margin="0,0,0,6">
-            <TextBlock x:Name="WatchTitle" Text="自选 / 持仓" FontSize="10" FontWeight="Bold" Foreground="#64748B" HorizontalAlignment="Left" TextTrimming="CharacterEllipsis" Margin="0,0,64,0"/>
-            <TextBlock x:Name="DataTime" Text="连接中…" FontSize="9" Foreground="#94A3B8" HorizontalAlignment="Right"/>
+            <TextBlock x:Name="WatchTitle" Text="自选 / 持仓" FontSize="10.5" FontWeight="Bold" Foreground="#475569" HorizontalAlignment="Left" TextTrimming="CharacterEllipsis" Margin="0,0,76,0"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+              <Ellipse x:Name="DataDot" Width="5" Height="5" Fill="#94A3B8" Margin="0,0,4,0" VerticalAlignment="Center"/>
+              <TextBlock x:Name="DataTime" Text="连接中…" FontSize="9" Foreground="#94A3B8"/>
+            </StackPanel>
           </Grid>
-          <ScrollViewer x:Name="WatchScroll" MaxHeight="238" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <ScrollViewer x:Name="WatchScroll" MaxHeight="246" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <StackPanel x:Name="WatchRows"/>
           </ScrollViewer>
         </StackPanel>
       </Border>
 
-      <Border x:Name="SentCard" Background="#F7FFFFFF" CornerRadius="14" Padding="10,8,9,8" Margin="0,6,0,0" BorderBrush="#1A94A3B8" BorderThickness="1">
+      <Border x:Name="SentCard" Background="#F7FFFFFF" CornerRadius="14" Padding="11,9,10,9" Margin="0,6,0,0" BorderBrush="#1A94A3B8" BorderThickness="1">
         <Border.Effect>
           <DropShadowEffect BlurRadius="16" ShadowDepth="2" Direction="270" Opacity="0.14" Color="#0F172A"/>
         </Border.Effect>
         <StackPanel>
-          <Grid x:Name="IdxGrid" Margin="0,0,0,6"/>
-          <Border Height="1" Background="#E8EDF4" Margin="0,0,0,6"/>
+          <Grid x:Name="IdxGrid" Margin="0,0,0,8"/>
+          <Border Height="1" Background="#E8EDF4" Margin="0,0,0,7"/>
+          <Grid x:Name="BreadthBar" Height="6" Margin="0,0,0,7">
+            <Border CornerRadius="3" Background="#EEF2F6"/>
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="BreadthUpCol" Width="0*"/>
+                <ColumnDefinition x:Name="BreadthFlatCol" Width="0*"/>
+                <ColumnDefinition x:Name="BreadthDownCol" Width="0*"/>
+              </Grid.ColumnDefinitions>
+              <Border x:Name="BreadthUp" Grid.Column="0" Background="#E23B2E" CornerRadius="3,0,0,3"/>
+              <Border x:Name="BreadthFlat" Grid.Column="1" Background="#CBD5E1"/>
+              <Border x:Name="BreadthDown" Grid.Column="2" Background="#0A9D63" CornerRadius="0,3,3,0"/>
+            </Grid>
+          </Grid>
           <Grid>
-            <TextBlock x:Name="SentLine" Text="涨跌 --" FontSize="10" Foreground="#64748B" VerticalAlignment="Center"/>
-            <Border x:Name="MoodPill" HorizontalAlignment="Right" CornerRadius="6" Padding="6,2,6,1" Background="#F1F5F9">
-              <TextBlock x:Name="MoodText" Text="--" FontSize="10" FontWeight="Bold" Foreground="#64748B"/>
+            <StackPanel VerticalAlignment="Center" Margin="0,0,52,0">
+              <TextBlock x:Name="SentLine" Text="涨跌 --" FontSize="9.5" Foreground="#475569" TextTrimming="CharacterEllipsis"/>
+              <TextBlock x:Name="LimitLine" Text="" FontSize="9" Foreground="#94A3B8" Margin="0,2,0,0"/>
+            </StackPanel>
+            <Border x:Name="MoodPill" HorizontalAlignment="Right" VerticalAlignment="Center" CornerRadius="6" Padding="7,2,7,2" Background="#F1F5F9">
+              <TextBlock x:Name="MoodText" Text="--" FontSize="9.5" FontWeight="Bold" Foreground="#64748B"/>
             </Border>
           </Grid>
         </StackPanel>
@@ -1213,9 +1255,12 @@ $script:upBg = New-Brush '#FDEAE8'
 $script:downBg = New-Brush '#E4F6EE'
 $script:flatBg = New-Brush '#EEF2F6'
 $script:rowBg = New-Brush '#F4F7FB'
+$script:rowBorderNone = New-Brush '#00000000'
+$script:defaultCardBg = New-Brush '#F7FFFFFF'
+$script:defaultCardBorder = New-Brush '#1A94A3B8'
 
 # 命名元素索引
-$script:namedList = @('Bubble','BubbleText','PetRoot','WatchCard','SentCard','DataTime','WatchTitle','WatchRows','IdxGrid','SentLine','MoodPill','MoodText','PetScale','PetShift','EyeL','EyeR','EyeHL','EyeHR','ClosedL','ClosedR','HappyL','HappyR','BrowL','BrowR','BigEyeL','BigEyeR','BigHL','BigHR','MouthN','MouthHappy','MouthSad','MouthO','Sweat','Zzz')
+$script:namedList = @('Bubble','BubbleAccent','BubbleHead','BubbleTagBg','BubbleTag','BubbleTitle','BubbleText','PetRoot','WatchCard','SentCard','DataDot','DataTime','WatchTitle','WatchRows','IdxGrid','BreadthBar','BreadthUp','BreadthFlat','BreadthDown','BreadthUpCol','BreadthFlatCol','BreadthDownCol','SentLine','LimitLine','MoodPill','MoodText','PetScale','PetShift','EyeL','EyeR','EyeHL','EyeHR','ClosedL','ClosedR','HappyL','HappyR','BrowL','BrowR','BigEyeL','BigEyeR','BigHL','BigHR','MouthN','MouthHappy','MouthSad','MouthO','Sweat','SparkL','SparkR','Zzz')
 $script:els = @{}
 foreach($n in $script:namedList){
   try { $script:els[$n] = $script:win.FindName($n) } catch { $script:els[$n] = $null }
@@ -1247,6 +1292,9 @@ $script:blink = $false
 $script:blinkUntil = [DateTime]::MinValue
 $script:nextBlink = (Get-Date).AddSeconds(3)
 $script:alertUntil = [DateTime]::MinValue
+$script:alertFace = 'alert'
+$script:rowAlerts = @{}
+$script:marketAlertUntil = [DateTime]::MinValue
 $script:bubbleVisible = $false
 $script:bubbleUntil = [DateTime]::MinValue
 $script:bubbleQueue = New-Object System.Collections.ArrayList
@@ -1274,7 +1322,7 @@ $script:loginOpen = $false
 $script:loginWin = $null
 $script:loginEls = @{}
 $script:loginMode = 'login'
-$script:debugKeepVisible = [bool]($AutoOpenSettings -or $AutoOpenLogin -or $AutoLoginUser -or $AutoRegisterUser -or $AutoLogout)
+$script:debugKeepVisible = [bool]($AutoOpenSettings -or $AutoOpenLogin -or $AutoLoginUser -or $AutoRegisterUser -or $AutoLogout -or $Shot -or $TestAlert)
 $script:setWin = $null
 $script:setEls = @{}
 $script:setRows = @()
@@ -1303,16 +1351,21 @@ function Set-Vis([string]$name, [string]$v){
 # ==================== 桌宠表情 ====================
 function Apply-Face {
   $mode = $script:baseMood
-  if((Get-Date) -lt $script:alertUntil){ $mode = 'alert' }
-  elseif($script:blink -and $mode -ne 'sleep'){ $mode = 'blink' }
+  if((Get-Date) -lt $script:alertUntil){
+    $mode = [string]$script:alertFace
+    if(-not $mode){ $mode = 'alert' }
+  } elseif($script:blink -and $mode -ne 'sleep'){
+    $mode = 'blink'
+  }
   if($script:faceMode -eq $mode){ return }
   $script:faceMode = $mode
-  $variant = @('EyeL','EyeR','EyeHL','EyeHR','ClosedL','ClosedR','HappyL','HappyR','BrowL','BrowR','BigEyeL','BigEyeR','BigHL','BigHR','MouthN','MouthHappy','MouthSad','MouthO','Sweat','Zzz')
+  $variant = @('EyeL','EyeR','EyeHL','EyeHR','ClosedL','ClosedR','HappyL','HappyR','BrowL','BrowR','BigEyeL','BigEyeR','BigHL','BigHR','MouthN','MouthHappy','MouthSad','MouthO','Sweat','SparkL','SparkR','Zzz')
   foreach($n in $variant){ Set-Vis $n 'Collapsed' }
   $toShow = @()
   if($mode -eq 'normal'){ $toShow = @('EyeL','EyeR','EyeHL','EyeHR','MouthN') }
   elseif($mode -eq 'blink'){ $toShow = @('ClosedL','ClosedR','MouthN') }
   elseif($mode -eq 'happy'){ $toShow = @('HappyL','HappyR','MouthHappy') }
+  elseif($mode -eq 'excited'){ $toShow = @('HappyL','HappyR','MouthHappy','SparkL','SparkR') }
   elseif($mode -eq 'sad'){ $toShow = @('EyeL','EyeR','EyeHL','EyeHR','BrowL','BrowR','MouthSad','Sweat') }
   elseif($mode -eq 'alert'){ $toShow = @('BigEyeL','BigEyeR','BigHL','BigHR','MouthO') }
   elseif($mode -eq 'sleep'){ $toShow = @('ClosedL','ClosedR','MouthN','Zzz') }
@@ -1347,29 +1400,95 @@ function Start-Breathe {
   } catch {}
 }
 
-# ==================== 气泡 ====================
+# ==================== 气泡与提醒样式 ====================
+function Get-BubbleStyle([string]$kind){
+  $s = @{
+    tag = ''; accent = '#2563EB'; bg = '#FFFFFF'; border = '#1A94A3B8'; fg = '#2563EB'
+    tagBg = '#EEF4FF'; face = ''; rowTag = ''; rowBg = '#F4F7FB'; rowBorder = '#00000000'
+    sentBorder = ''; sentBg = ''
+  }
+  if($kind -eq 'price'){
+    $s.tag = '到价'; $s.accent = '#D97706'; $s.bg = '#FFF9EC'; $s.border = '#F1D39E'; $s.fg = '#B45309'; $s.tagBg = '#FCEFD5'
+    $s.face = 'alert'; $s.rowTag = '到价'; $s.rowBg = '#FFF7E6'; $s.rowBorder = '#F0C36B'
+  } elseif($kind -eq 'zt' -or $kind -eq 'squ'){
+    if($kind -eq 'zt'){ $s.tag = '涨停'; $s.rowTag = '涨停' } else { $s.tag = '急拉'; $s.rowTag = '急拉' }
+    $s.accent = '#E23B2E'; $s.bg = '#FEF3F1'; $s.border = '#F5C4BD'; $s.fg = '#C81E1E'; $s.tagBg = '#FADBD7'
+    $s.face = 'excited'; $s.rowBg = '#FDECEA'; $s.rowBorder = '#F2B4AC'
+  } elseif($kind -eq 'dt' -or $kind -eq 'dmp'){
+    if($kind -eq 'dt'){ $s.tag = '跌停'; $s.rowTag = '跌停' } else { $s.tag = '急跌'; $s.rowTag = '急跌' }
+    $s.accent = '#0A9D63'; $s.bg = '#EEFBF5'; $s.border = '#B9E6D1'; $s.fg = '#047857'; $s.tagBg = '#D3F2E3'
+    $s.face = 'sad'; $s.rowBg = '#E4F6EE'; $s.rowBorder = '#9FDCC2'
+  } elseif($kind -eq 'breadthUp'){
+    $s.tag = '普涨'; $s.accent = '#E23B2E'; $s.bg = '#FEF3F1'; $s.border = '#F5C4BD'; $s.fg = '#C81E1E'; $s.tagBg = '#FADBD7'
+    $s.face = 'excited'; $s.sentBorder = '#F0B3AB'; $s.sentBg = '#FFF8F7'
+  } elseif($kind -eq 'breadthDown'){
+    $s.tag = '普跌'; $s.accent = '#0A9D63'; $s.bg = '#EEFBF5'; $s.border = '#B9E6D1'; $s.fg = '#047857'; $s.tagBg = '#D3F2E3'
+    $s.face = 'sad'; $s.sentBorder = '#9FDCC2'; $s.sentBg = '#F7FDFA'
+  }
+  return $s
+}
+
+function Set-BubbleVisual([string]$kind, [string]$title, [string]$text){
+  $e = $script:els
+  $st = Get-BubbleStyle $kind
+  Set-Text $e['BubbleTag'] $st.tag
+  Set-Text $e['BubbleTitle'] $title
+  Set-Text $e['BubbleText'] $text
+  if($e['BubbleTagBg']){
+    if($st.tag){ $e['BubbleTagBg'].Visibility = 'Visible' } else { $e['BubbleTagBg'].Visibility = 'Collapsed' }
+    $e['BubbleTagBg'].Background = New-Brush $st.tagBg
+  }
+  if($e['BubbleHead']){
+    if($st.tag -or $title){ $e['BubbleHead'].Visibility = 'Visible' } else { $e['BubbleHead'].Visibility = 'Collapsed' }
+  }
+  if($e['BubbleTag']){ $e['BubbleTag'].Foreground = New-Brush $st.fg }
+  if($e['BubbleAccent']){ $e['BubbleAccent'].Background = New-Brush $st.accent }
+  if($e['Bubble']){
+    $e['Bubble'].Background = New-Brush $st.bg
+    $e['Bubble'].BorderBrush = New-Brush $st.border
+  }
+}
+
 function Show-Bubble([string]$text, [double]$sec, [switch]$Calm){
   if(-not $script:els['Bubble']){ return }
-  Set-Text $script:els['BubbleText'] $text
+  Set-BubbleVisual 'info' '' $text
   $script:els['Bubble'].Visibility = 'Visible'
   $script:bubbleVisible = $true
   $script:bubbleUntil = (Get-Date).AddSeconds($sec)
   if(-not $Calm){
+    $script:alertFace = 'alert'
     $script:alertUntil = (Get-Date).AddSeconds(4.5)
     Apply-Face
     Bounce-Pet
   }
 }
-function Push-Alert([string]$text){
+
+function Show-AlertItem($item){
+  if(-not $script:els['Bubble']){ return }
+  $kind = [string]$item.kind
+  $st = Get-BubbleStyle $kind
+  Set-BubbleVisual $kind ([string]$item.title) ([string]$item.text)
+  $script:els['Bubble'].Visibility = 'Visible'
+  $script:bubbleVisible = $true
+  $script:bubbleUntil = (Get-Date).AddSeconds(7)
+  if($st.face){
+    $script:alertFace = [string]$st.face
+    $script:alertUntil = (Get-Date).AddSeconds(5.5)
+    Apply-Face
+    Bounce-Pet
+  }
+}
+
+function Push-Alert([string]$kind, [string]$title, [string]$text){
   if(-not $text){ return }
-  [void]$script:bubbleQueue.Add($text)
+  [void]$script:bubbleQueue.Add(@{ kind = $kind; title = $title; text = $text })
   if(-not $script:bubbleVisible){ Show-Next-Bubble }
 }
 function Show-Next-Bubble {
   if($script:bubbleQueue.Count -le 0){ return }
-  $t = [string]$script:bubbleQueue[0]
+  $item = $script:bubbleQueue[0]
   $script:bubbleQueue.RemoveAt(0)
-  Show-Bubble $t 7
+  Show-AlertItem $item
 }
 function Update-Bubble([DateTime]$now){
   if(-not $script:bubbleVisible){ return }
@@ -1378,6 +1497,70 @@ function Update-Bubble([DateTime]$now){
     else {
       if($script:els['Bubble']){ $script:els['Bubble'].Visibility = 'Collapsed' }
       $script:bubbleVisible = $false
+    }
+  }
+}
+
+# 自选行 / 大盘卡的提醒高亮
+function Set-RowAlert([string]$code, [string]$kind){
+  try {
+    if(-not $script:watchRefs.ContainsKey($code)){ return }
+    $st = Get-BubbleStyle $kind
+    if(-not $st.rowTag){ return }
+    $r = $script:watchRefs[$code]
+    if($r.Row){
+      $r.Row.Background = New-Brush $st.rowBg
+      $r.Row.BorderBrush = New-Brush $st.rowBorder
+    }
+    if($r.TagBg){
+      $r.TagBg.Background = New-Brush $st.tagBg
+      $r.TagBg.Visibility = 'Visible'
+    }
+    if($r.TagText){
+      Set-Text $r.TagText $st.rowTag
+      $r.TagText.Foreground = New-Brush $st.fg
+    }
+    $script:rowAlerts[$code] = (Get-Date).AddSeconds(12)
+  } catch {}
+}
+
+function Set-MarketAlert([string]$kind){
+  try {
+    $st = Get-BubbleStyle $kind
+    if(-not $st.sentBorder){ return }
+    $card = $script:els['SentCard']
+    if($card){
+      $card.BorderBrush = New-Brush $st.sentBorder
+      $card.Background = New-Brush $st.sentBg
+    }
+    $script:marketAlertUntil = (Get-Date).AddSeconds(12)
+  } catch {}
+}
+
+function Update-AlertHighlights([DateTime]$now){
+  if($script:rowAlerts.Count -gt 0){
+    $expired = @()
+    foreach($k in @($script:rowAlerts.Keys)){
+      if($now -ge $script:rowAlerts[$k]){ $expired += [string]$k }
+    }
+    foreach($k in $expired){
+      $script:rowAlerts.Remove($k)
+      if($script:watchRefs.ContainsKey($k)){
+        $r = $script:watchRefs[$k]
+        if($r.Row){
+          $r.Row.Background = $script:rowBg
+          $r.Row.BorderBrush = $script:rowBorderNone
+        }
+        if($r.TagBg){ $r.TagBg.Visibility = 'Collapsed' }
+      }
+    }
+  }
+  if($script:marketAlertUntil -ne [DateTime]::MinValue -and $now -ge $script:marketAlertUntil){
+    $script:marketAlertUntil = [DateTime]::MinValue
+    $card = $script:els['SentCard']
+    if($card){
+      $card.BorderBrush = $script:defaultCardBorder
+      $card.Background = $script:defaultCardBg
     }
   }
 }
@@ -1459,6 +1642,7 @@ function Build-WatchRows {
   if(-not $panel){ return }
   $panel.Children.Clear()
   $script:watchRefs = @{}
+  $script:rowAlerts = @{}
   $items = @($script:effWatch)
   if($items.Count -le 0){
     $tv = New-Object System.Windows.Controls.TextBlock
@@ -1478,6 +1662,8 @@ function Build-WatchRows {
     $rowBorder.Padding = New-Object System.Windows.Thickness(8,5,8,5)
     $rowBorder.Margin = New-Object System.Windows.Thickness(0,0,0,4)
     $rowBorder.Background = $script:rowBg
+    $rowBorder.BorderThickness = New-Object System.Windows.Thickness(1)
+    $rowBorder.BorderBrush = $script:rowBorderNone
 
     $grid = New-Object System.Windows.Controls.Grid
     $c0 = New-Object System.Windows.Controls.ColumnDefinition
@@ -1485,12 +1671,14 @@ function Build-WatchRows {
     $c1 = New-Object System.Windows.Controls.ColumnDefinition
     $c1.Width = [System.Windows.GridLength]::Auto
     $c2 = New-Object System.Windows.Controls.ColumnDefinition
-    $c2.Width = New-Object System.Windows.GridLength(62)
+    $c2.Width = New-Object System.Windows.GridLength(64)
     $grid.ColumnDefinitions.Add($c0)
     $grid.ColumnDefinitions.Add($c1)
     $grid.ColumnDefinitions.Add($c2)
 
     $sp = New-Object System.Windows.Controls.StackPanel
+    $nameLine = New-Object System.Windows.Controls.StackPanel
+    $nameLine.Orientation = [System.Windows.Controls.Orientation]::Horizontal
     $tbName = New-Object System.Windows.Controls.TextBlock
     $nmText = [string]$w.name
     if(-not $nmText){ $nmText = $code }
@@ -1499,19 +1687,47 @@ function Build-WatchRows {
     $tbName.FontWeight = [System.Windows.FontWeights]::SemiBold
     $tbName.Foreground = $script:inkBrush
     $tbName.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
+    $tbName.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    [void]$nameLine.Children.Add($tbName)
+
+    if($nmText -ne $code){
+      $tbCode = New-Object System.Windows.Controls.TextBlock
+      $tbCode.Text = $code
+      $tbCode.FontSize = 8.5
+      $tbCode.Foreground = $script:mutedBrush
+      $tbCode.Margin = New-Object System.Windows.Thickness(4,2,0,0)
+      $tbCode.VerticalAlignment = [System.Windows.VerticalAlignment]::Bottom
+      [void]$nameLine.Children.Add($tbCode)
+    }
+
+    $tagBg = New-Object System.Windows.Controls.Border
+    $tagBg.CornerRadius = New-Object System.Windows.CornerRadius(4)
+    $tagBg.Padding = New-Object System.Windows.Thickness(4,0,4,1)
+    $tagBg.Margin = New-Object System.Windows.Thickness(5,0,0,0)
+    $tagBg.Background = $script:upBg
+    $tagBg.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+    $tagBg.Visibility = 'Collapsed'
+    $tagText = New-Object System.Windows.Controls.TextBlock
+    $tagText.Text = ''
+    $tagText.FontSize = 8.5
+    $tagText.FontWeight = [System.Windows.FontWeights]::Bold
+    $tagText.Foreground = $script:upBrush
+    $tagBg.Child = $tagText
+    [void]$nameLine.Children.Add($tagBg)
+
     $tbPnl = New-Object System.Windows.Controls.TextBlock
     $tbPnl.Text = ''
     $tbPnl.FontSize = 9
     $tbPnl.Foreground = $script:mutedBrush
     $tbPnl.Visibility = 'Collapsed'
-    [void]$sp.Children.Add($tbName)
+    [void]$sp.Children.Add($nameLine)
     [void]$sp.Children.Add($tbPnl)
     [System.Windows.Controls.Grid]::SetColumn($sp, 0)
     [void]$grid.Children.Add($sp)
 
     $tbPrice = New-Object System.Windows.Controls.TextBlock
     $tbPrice.Text = '--'
-    $tbPrice.FontSize = 12
+    $tbPrice.FontSize = 12.5
     $tbPrice.FontWeight = [System.Windows.FontWeights]::SemiBold
     $tbPrice.Foreground = $script:inkBrush
     $tbPrice.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
@@ -1521,7 +1737,7 @@ function Build-WatchRows {
 
     $pctBorder = New-Object System.Windows.Controls.Border
     $pctBorder.CornerRadius = New-Object System.Windows.CornerRadius(6)
-    $pctBorder.Padding = New-Object System.Windows.Thickness(6,2,6,2)
+    $pctBorder.Padding = New-Object System.Windows.Thickness(4,3,4,3)
     $pctBorder.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
     $pctBorder.Background = $script:flatBg
     $tbPct = New-Object System.Windows.Controls.TextBlock
@@ -1536,7 +1752,10 @@ function Build-WatchRows {
 
     $rowBorder.Child = $grid
     [void]$panel.Children.Add($rowBorder)
-    $script:watchRefs[$code] = @{ Name = $tbName; Price = $tbPrice; Pct = $tbPct; PctBg = $pctBorder; Pnl = $tbPnl; Item = $w }
+    $script:watchRefs[$code] = @{
+      Name = $tbName; Price = $tbPrice; Pct = $tbPct; PctBg = $pctBorder; Pnl = $tbPnl
+      Row = $rowBorder; TagBg = $tagBg; TagText = $tagText; Item = $w
+    }
   }
 }
 
@@ -1586,18 +1805,38 @@ function Build-IndexCells {
   }
 }
 
+function Set-BreadthCols([double]$up, [double]$flat, [double]$down){
+  $tot = $up + $flat + $down
+  $cu = $script:els['BreadthUpCol']
+  $cf = $script:els['BreadthFlatCol']
+  $cd = $script:els['BreadthDownCol']
+  if(-not $cu -or -not $cf -or -not $cd){ return }
+  if($tot -le 0){
+    $cu.Width = New-Object System.Windows.GridLength(0, [System.Windows.GridUnitType]::Star)
+    $cf.Width = New-Object System.Windows.GridLength(0, [System.Windows.GridUnitType]::Star)
+    $cd.Width = New-Object System.Windows.GridLength(0, [System.Windows.GridUnitType]::Star)
+    return
+  }
+  $cu.Width = New-Object System.Windows.GridLength(($up / $tot), [System.Windows.GridUnitType]::Star)
+  $cf.Width = New-Object System.Windows.GridLength(([Math]::Max($flat, 0.001 * $tot) / $tot), [System.Windows.GridUnitType]::Star)
+  $cd.Width = New-Object System.Windows.GridLength(($down / $tot), [System.Windows.GridUnitType]::Star)
+}
+
 function Update-Sentiment($data){
   $lineEl = $script:els['SentLine']
+  $limitEl = $script:els['LimitLine']
   $moodText = $script:els['MoodText']
   $moodPill = $script:els['MoodPill']
   $b = $data.breadth
   $lim = $data.limits
-  $parts = @()
   if($b){
-    $parts += ("涨 " + $b.up + " · 平 " + $b.flat + " · 跌 " + $b.down)
-    $tot = [double]$b.up + [double]$b.flat + [double]$b.down
+    $up = [double]$b.up; $flat = [double]$b.flat; $down = [double]$b.down
+    $tot = $up + $flat + $down
+    if($lineEl){ Set-Text $lineEl ("涨 {0} · 平 {1} · 跌 {2}" -f $b.up, $b.flat, $b.down) }
+    Set-Vis 'BreadthBar' 'Visible'
+    Set-BreadthCols $up $flat $down
     $score = 50
-    if($tot -gt 0){ $score = [Math]::Round((([double]$b.up - [double]$b.down) / $tot) * 50 + 50) }
+    if($tot -gt 0){ $score = [Math]::Round((($up - $down) / $tot) * 50 + 50) }
     if($score -lt 0){ $score = 0 }
     if($score -gt 100){ $score = 100 }
     $label = '中性'
@@ -1606,23 +1845,31 @@ function Update-Sentiment($data){
     elseif($score -ge 42){ $label = '中性' }
     elseif($score -ge 25){ $label = '偏弱' }
     else { $label = '冰点' }
-    if($moodText){ Set-Text $moodText $label; Set-Text $script:els['MoodText'] $label }
-    if($moodPill -and $moodText){
-      if($score -ge 60){ $moodText.Foreground = $script:upBrush; $moodPill.Background = $script:upBg }
-      elseif($score -le 40){ $moodText.Foreground = $script:downBrush; $moodPill.Background = $script:downBg }
-      else { $moodText.Foreground = $script:flatBrush; $moodPill.Background = $script:flatBg }
+    if($moodText){
+      Set-Text $moodText $label
+      if($moodPill){
+        if($score -ge 60){ $moodText.Foreground = $script:upBrush; $moodPill.Background = $script:upBg }
+        elseif($score -le 40){ $moodText.Foreground = $script:downBrush; $moodPill.Background = $script:downBg }
+        else { $moodText.Foreground = $script:flatBrush; $moodPill.Background = $script:flatBg }
+      }
     }
   } else {
-    $parts += '涨跌 --'
+    if($lineEl){ Set-Text $lineEl '涨跌 --' }
+    Set-Vis 'BreadthBar' 'Collapsed'
+    if($moodText){
+      Set-Text $moodText '--'
+      if($moodPill){ $moodText.Foreground = $script:flatBrush; $moodPill.Background = $script:flatBg }
+    }
   }
   if($lim){
     $ztTxt = '--'
     if($null -ne $lim.zt){ $ztTxt = [string]$lim.zt }
     $dtTxt = '--'
     if($null -ne $lim.dt){ $dtTxt = [string]$lim.dt }
-    $parts += ("涨停 " + $ztTxt + " · 跌停 " + $dtTxt)
+    if($limitEl){ Set-Text $limitEl ("涨停 {0} · 跌停 {1}" -f $ztTxt, $dtTxt) }
+  } elseif($limitEl){
+    Set-Text $limitEl ''
   }
-  if($lineEl){ Set-Text $lineEl ($parts -join ' · ') }
 }
 
 function Get-BaseMood($data){
@@ -1725,11 +1972,13 @@ function Check-Alerts($data){
       $hi = [double]$cfgItem.alertHigh
       $lo = [double]$cfgItem.alertLow
       if($hi -gt 0 -and $price -ge $hi -and -not (Test-Cooldown ($code + ':hi') 1800)){
-        Push-Alert ("{0} 触及到价上限 {1}（现价 {2}，{3}）" -f $name, $hi.ToString('0.00'), (Format-Price $price $code), (Format-Pct $pct))
+        Push-Alert 'price' $name ("触及到价上限 {0}`n现价 {1}（{2}）" -f $hi.ToString('0.00'), (Format-Price $price $code), (Format-Pct $pct))
+        Set-RowAlert $code 'price'
         Set-Cooldown ($code + ':hi')
       }
       if($lo -gt 0 -and $price -le $lo -and -not (Test-Cooldown ($code + ':lo') 1800)){
-        Push-Alert ("{0} 触及到价下限 {1}（现价 {2}，{3}）" -f $name, $lo.ToString('0.00'), (Format-Price $price $code), (Format-Pct $pct))
+        Push-Alert 'price' $name ("触及到价下限 {0}`n现价 {1}（{2}）" -f $lo.ToString('0.00'), (Format-Price $price $code), (Format-Pct $pct))
+        Set-RowAlert $code 'price'
         Set-Cooldown ($code + ':lo')
       }
     }
@@ -1741,10 +1990,12 @@ function Check-Alerts($data){
       if($code -match '^(30|68)'){ $lim = 20.0 }
       elseif($code -match '^(4|8|92)'){ $lim = 30.0 }
       if($pct -ge ($lim - 0.15) -and -not (Test-Cooldown ($code + ':zt') 3600)){
-        Push-Alert ("{0} 涨停 {1} 封板" -f $name, (Format-Pct $pct))
+        Push-Alert 'zt' $name ("封板 {0} · 现价 {1}" -f (Format-Pct $pct), (Format-Price $price $code))
+        Set-RowAlert $code 'zt'
         Set-Cooldown ($code + ':zt')
       } elseif($pct -le -($lim - 0.15) -and -not (Test-Cooldown ($code + ':dt') 3600)){
-        Push-Alert ("{0} 跌停 {1}" -f $name, (Format-Pct $pct))
+        Push-Alert 'dt' $name ("跌停 {0} · 现价 {1}" -f (Format-Pct $pct), (Format-Price $price $code))
+        Set-RowAlert $code 'dt'
         Set-Cooldown ($code + ':dt')
       }
     }
@@ -1760,10 +2011,12 @@ function Check-Alerts($data){
         if($span -ge 60){
           $diff = $pct - [double]$old.pct
           if($diff -ge $th -and -not (Test-Cooldown ($code + ':squ') 900)){
-            Push-Alert ("{0} 3分钟内急拉 +{1}%（{2}）" -f $name, $diff.ToString('0.0'), (Format-Pct $pct))
+            Push-Alert 'squ' $name ("3 分钟急拉 +{0}% · 现价 {1}（{2}）" -f $diff.ToString('0.0'), (Format-Price $price $code), (Format-Pct $pct))
+            Set-RowAlert $code 'squ'
             Set-Cooldown ($code + ':squ')
           } elseif($diff -le -$th -and -not (Test-Cooldown ($code + ':dmp') 900)){
-            Push-Alert ("{0} 3分钟内急跌 {1}%（{2}）" -f $name, $diff.ToString('0.0'), (Format-Pct $pct))
+            Push-Alert 'dmp' $name ("3 分钟急跌 {0}% · 现价 {1}（{2}）" -f $diff.ToString('0.0'), (Format-Price $price $code), (Format-Pct $pct))
+            Set-RowAlert $code 'dmp'
             Set-Cooldown ($code + ':dmp')
           }
         }
@@ -1777,10 +2030,12 @@ function Check-Alerts($data){
     if($tot -gt 0 -and -not (Test-Cooldown 'sent' 1800)){
       $ratio = [double]$b.up / $tot
       if($ratio -ge 0.78){
-        Push-Alert ("两市普涨：上涨 {0} 家，占比 {1}%" -f $b.up, [Math]::Round($ratio * 100))
+        Push-Alert 'breadthUp' '两市' ("上涨 {0} 家 · 上涨占比 {1}%" -f $b.up, [Math]::Round($ratio * 100))
+        Set-MarketAlert 'breadthUp'
         Set-Cooldown 'sent'
       } elseif($ratio -le 0.22){
-        Push-Alert ("两市普跌：下跌 {0} 家，上涨占比仅 {1}%" -f $b.down, [Math]::Round($ratio * 100))
+        Push-Alert 'breadthDown' '两市' ("下跌 {0} 家 · 上涨占比 {1}%" -f $b.down, [Math]::Round($ratio * 100))
+        Set-MarketAlert 'breadthDown'
         Set-Cooldown 'sent'
       }
     }
@@ -1883,18 +2138,23 @@ function Tick-All {
   }
   # 4) 气泡
   Update-Bubble $now
-  # 5) 数据时间 / 延迟提示
+  # 5) 提醒高亮到期（自选行 / 大盘卡）
+  Update-AlertHighlights $now
+  # 6) 数据时间 / 延迟提示
   $tEl = $script:els['DataTime']
   if($tEl -and $script:lastData){
     try {
       $at = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$script:lastData.at).LocalDateTime
       $age = [DateTimeOffset]::Now.ToUnixTimeMilliseconds() - [long]$script:lastData.at
+      $dot = $script:els['DataDot']
       if($age -gt 20000){
         Set-Text $tEl ("数据延迟 " + [Math]::Floor($age / 1000) + "s")
         $tEl.Foreground = $script:warnBrush
+        if($dot){ $dot.Fill = $script:warnBrush }
       } else {
         Set-Text $tEl ("更新 " + $at.ToString('HH:mm:ss'))
         $tEl.Foreground = $script:mutedBrush
+        if($dot){ $dot.Fill = $script:mutedBrush }
       }
     } catch {}
   }
@@ -3340,6 +3600,37 @@ if($AutoLogout){
     try { Invoke-PetLogout; Write-PetLog 'autologout: done' } catch {}
   })
   $autoLogoutTimer.Start()
+}
+if($TestAlert){
+  $testAlertTimer = New-Object System.Windows.Threading.DispatcherTimer
+  $testAlertTimer.Interval = [TimeSpan]::FromMilliseconds(3400)
+  $testAlertTimer.Add_Tick({
+    $testAlertTimer.Stop()
+    try {
+      $kind = [string]$TestAlert
+      $title = '贵州茅台'
+      $text = "触及到价上限 1520.00`n现价 1531.00（+0.07%）"
+      $row = $false
+      if($kind -eq 'price'){ $row = $true }
+      elseif($kind -eq 'zt'){ $text = '封板 +10.00% · 现价 12.34'; $row = $true }
+      elseif($kind -eq 'dt'){ $text = '跌停 -10.00% · 现价 12.34'; $row = $true }
+      elseif($kind -eq 'squ'){ $text = '3 分钟急拉 +2.4% · 现价 12.34（+1.2%）'; $row = $true }
+      elseif($kind -eq 'dmp'){ $text = '3 分钟急跌 -2.1% · 现价 12.34（-1.2%）'; $row = $true }
+      elseif($kind -eq 'breadthUp'){ $title = '两市'; $text = '上涨 4200 家 · 上涨占比 82%' }
+      elseif($kind -eq 'breadthDown'){ $title = '两市'; $text = '下跌 4150 家 · 上涨占比 16%' }
+      if($row -and $script:watchRefs.Count -gt 0){
+        foreach($k in @($script:watchRefs.Keys)){
+          $title = [string]$script:watchRefs[$k].Item.name
+          Set-RowAlert $k $kind
+          break
+        }
+      }
+      if($kind -eq 'breadthUp' -or $kind -eq 'breadthDown'){ Set-MarketAlert $kind }
+      Push-Alert $kind $title $text
+      Write-PetLog ('testalert: ' + $kind)
+    } catch { Write-PetLog ('testalert error: ' + $_.Exception.Message) }
+  })
+  $testAlertTimer.Start()
 }
 if($AutoOpenLogin){
   $loginOpenTimer = New-Object System.Windows.Threading.DispatcherTimer
