@@ -113,6 +113,8 @@ async function waitFor(fn, timeout, step) {
 
     await send('Page.enable');
     await send('Runtime.enable');
+    await send('Network.enable');
+    await send('Network.setBlockedURLs', { urls: ['http://127.0.0.1:17321/*'] });
     await send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 900, deviceScaleFactor: 1, mobile: false });
     await sleep(1500);
 

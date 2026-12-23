@@ -9,7 +9,13 @@
   [switch]$AutoOpenSettings,
   [switch]$AutoSaveSettings,
   [int]$SettingsTab = 0,
-  [switch]$ForceOffHours
+  [switch]$ForceOffHours,
+  [switch]$AutoOpenLogin,
+  [string]$AutoLoginUser = '',
+  [string]$AutoLoginPass = '',
+  [string]$AutoRegisterUser = '',
+  [string]$AutoRegisterPass = '',
+  [switch]$AutoLogout
 )
 
 # 盯盘桌宠 · 数据目录默认 %LOCALAPPDATA%\DingPaiTai
@@ -21,6 +27,7 @@ if($DataDir){ $script:DataDir = $DataDir } else { $script:DataDir = Join-Path $e
 $script:dataFile = Join-Path $script:DataDir 'cache\pet-data.json'
 $script:settingsPath = Join-Path $script:DataDir 'settings.json'
 $script:accountPath = Join-Path $script:DataDir 'account.json'
+$script:usersPath = Join-Path $script:DataDir 'users.json'
 $script:statePath = Join-Path $script:DataDir 'state.json'
 $script:refreshFlag = Join-Path $script:DataDir 'refresh.flag'
 $script:activateFlag = Join-Path $script:DataDir 'activate.flag'
@@ -94,6 +101,7 @@ function Get-DefaultSettings {
     hotkeys = @{ togglePet = 'Ctrl+Alt+D'; togglePanel = 'Ctrl+Alt+H'; refresh = 'Ctrl+Alt+F5'; settings = 'Ctrl+Alt+S'; openApp = 'Ctrl+Alt+W' }
     autoStart = $false
     autoHide = $true
+    loginUser = ''
     indexes = @(
       @{ code = 'sh000001'; name = '上证' },
       @{ code = 'sz399001'; name = '深证' },
@@ -137,6 +145,7 @@ function Read-SettingsFile([string]$path){
     }
     if($null -ne $j.autoStart){ $def.autoStart = [bool]$j.autoStart }
     if($null -ne $j.autoHide){ $def.autoHide = [bool]$j.autoHide }
+    if($j.loginUser){ $def.loginUser = ([string]$j.loginUser).Trim().ToLower() }
     if($j.indexes){
       $list = @()
       foreach($ix in @($j.indexes)){
@@ -172,6 +181,7 @@ function Write-SettingsFile([string]$path, $cfg){
       }
       autoStart = [bool]$cfg.autoStart
       autoHide = [bool]$cfg.autoHide
+      loginUser = [string]$cfg.loginUser
       indexes = @($cfg.indexes)
     }
     $json = ConvertTo-Json -InputObject $out -Depth 8
@@ -249,6 +259,194 @@ function Read-AccountFile([string]$path){
   } catch { return Get-DefaultAccount }
 }
 
+# ==================== 本机账户库（平台账号与各账户快照，用于宠物登录） ====================
+function ConvertTo-UserKey([string]$name){
+  return (([string]$name).Trim().ToLower())
+}
+
+function Get-DefaultUsersStore {
+  return @{ version = 1; updatedAt = 0; platformUser = ''; users = @{}; snapshots = @{} }
+}
+
+function Normalize-Snapshot($j){
+  $snap = @{ watchlist = @(); holdings = @{}; cash = 0.0; updatedAt = 0; source = 'platform' }
+  if(-not $j){ return $snap }
+  if($null -ne $j.cash){ $snap.cash = To-Num $j.cash }
+  if($null -ne $j.updatedAt){ $snap.updatedAt = [long]$j.updatedAt }
+  if($j.source){ $snap.source = [string]$j.source }
+  $seen = @{}
+  foreach($w in @($j.watchlist)){
+    if(-not $w){ continue }
+    $c = ConvertTo-PlainCode ([string]$w.code)
+    if($c -notmatch '^\d{6}$' -or $seen.ContainsKey($c)){ continue }
+    $seen[$c] = $true
+    $nm = ([string]$w.name).Trim()
+    if($nm.Length -gt 24){ $nm = $nm.Substring(0, 24) }
+    $hi = To-Num $w.alertHigh
+    $lo = To-Num $w.alertLow
+    if($hi -lt 0){ $hi = 0.0 }
+    if($lo -lt 0){ $lo = 0.0 }
+    $snap.watchlist += @{ code = $c; name = $nm; alertHigh = $hi; alertLow = $lo }
+    if($snap.watchlist.Count -ge 60){ break }
+  }
+  if($j.holdings){
+    foreach($p in $j.holdings.PSObject.Properties){
+      $c = ConvertTo-PlainCode ([string]$p.Name)
+      if($c -notmatch '^\d{6}$'){ continue }
+      $qty = To-Num $p.Value.qty
+      $cost = To-Num $p.Value.cost
+      if($qty -gt 0){ $snap.holdings[$c] = @{ qty = $qty; cost = $cost } }
+    }
+  }
+  return $snap
+}
+
+function Read-UsersFile([string]$path){
+  $store = Get-DefaultUsersStore
+  if(-not (Test-Path $path)){ return $store }
+  try {
+    $j = ConvertFrom-Json ([IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8))
+    if(-not $j){ return $store }
+    if($null -ne $j.updatedAt){ $store.updatedAt = [long]$j.updatedAt }
+    if($j.platformUser){ $store.platformUser = [string]$j.platformUser }
+    if($j.users){
+      foreach($p in $j.users.PSObject.Properties){
+        $u = $p.Value
+        if(-not $u -or -not $u.name -or -not $u.salt -or -not $u.hash){ continue }
+        $key = ConvertTo-UserKey ([string]$u.name)
+        if(-not $key){ continue }
+        $store.users[$key] = @{ name = [string]$u.name; salt = [string]$u.salt; hash = [string]$u.hash; created = [long](To-Num $u.created) }
+      }
+    }
+    if($j.snapshots){
+      foreach($p in $j.snapshots.PSObject.Properties){
+        $key = ConvertTo-UserKey ([string]$p.Name)
+        if(-not $key){ continue }
+        $store.snapshots[$key] = Normalize-Snapshot $p.Value
+      }
+    }
+  } catch {}
+  return $store
+}
+
+function Write-UsersFile([string]$path, $store){
+  try {
+    $out = @{
+      version = 1
+      updatedAt = [long]$store.updatedAt
+      platformUser = [string]$store.platformUser
+      users = $store.users
+      snapshots = $store.snapshots
+    }
+    if($null -eq $out.users){ $out.users = @{} }
+    if($null -eq $out.snapshots){ $out.snapshots = @{} }
+    $json = ConvertTo-Json -InputObject $out -Depth 10 -Compress
+    $tmp = $path + '.tmp'
+    [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    if(Test-Path $path){ [IO.File]::Delete($path) }
+    [IO.File]::Move($tmp, $path)
+    return $true
+  } catch { return $false }
+}
+
+function Get-Pbkdf2Hex([string]$pwd, [string]$salt){
+  try {
+    $saltBytes = [Text.Encoding]::UTF8.GetBytes($salt)
+    $kdf = [System.Security.Cryptography.Rfc2898DeriveBytes]::new($pwd, $saltBytes, 120000, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+    $bytes = $kdf.GetBytes(32)
+    $kdf.Dispose()
+    return (([BitConverter]::ToString($bytes) -replace '-', '').ToLower())
+  } catch { return '' }
+}
+
+function Get-FallbackHash([string]$pwd, [string]$salt){
+  $s = $salt + '|' + $pwd
+  [int64]$h1 = 2166136261
+  [int64]$h2 = 2654435769
+  [int64]$mask = 4294967295
+  for($i = 0; $i -lt $s.Length; $i++){
+    [int64]$c = [int][char]$s[$i]
+    $h1 = (($h1 -bxor $c) -band $mask)
+    $h1 = (($h1 * 16777619) -band $mask)
+    $h2 = (($h2 -bxor ($c + $i * 31)) -band $mask)
+    $h2 = (($h2 * 2246822519) -band $mask)
+  }
+  return 'f' + $h1.ToString('x') + $h2.ToString('x')
+}
+
+function Test-UserPassword($entry, [string]$pwd){
+  if(-not $entry){ return $false }
+  $h = ([string]$entry.hash).ToLower()
+  if($h.StartsWith('f')){ return ((Get-FallbackHash $pwd ([string]$entry.salt)) -eq $h) }
+  $calc = Get-Pbkdf2Hex $pwd ([string]$entry.salt)
+  return [bool]($calc -and ($calc -eq $h))
+}
+
+function Build-AccountFromSnapshot([string]$key, $store){
+  if(-not $store -or -not $store.snapshots.ContainsKey($key)){ return $null }
+  $snap = $store.snapshots[$key]
+  $name = $key
+  if($store.users.ContainsKey($key)){ $name = [string]$store.users[$key].name }
+  if($name.Length -gt 20){ $name = $name.Substring(0, 20) }
+  return @{
+    user = $name
+    source = [string]$snap.source
+    updatedAt = [long]$snap.updatedAt
+    watchlist = $snap.watchlist
+    holdings = $snap.holdings
+    cash = [double]$snap.cash
+  }
+}
+
+function Save-ActiveSnapshot($acct){
+  try {
+    if(-not $acct){ return }
+    $key = ConvertTo-UserKey ([string]$acct.user)
+    if(-not $key){ return }
+    $store = Read-UsersFile $script:usersPath
+    if(-not $store.users.ContainsKey($key) -and -not $store.snapshots.ContainsKey($key)){ return }
+    $wl = @()
+    foreach($w in @($acct.watchlist)){
+      $wl += @{ code = [string]$w.code; name = [string]$w.name; alertHigh = [double]$w.alertHigh; alertLow = [double]$w.alertLow }
+    }
+    $hold = @{}
+    foreach($c in @($acct.holdings.Keys)){
+      $h = $acct.holdings[$c]
+      if($h -and [double]$h.qty -gt 0){ $hold[[string]$c] = @{ qty = [double]$h.qty; cost = [double]$h.cost } }
+    }
+    $store.snapshots[$key] = @{
+      watchlist = $wl
+      holdings = $hold
+      cash = [double]$acct.cash
+      updatedAt = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
+      source = [string]$acct.source
+    }
+    [void](Write-UsersFile $script:usersPath $store)
+  } catch {}
+}
+
+function Resolve-StartupAccount {
+  $cfg = Read-SettingsFile $script:settingsPath
+  $store = Read-UsersFile $script:usersPath
+  $lk = ConvertTo-UserKey ([string]$cfg.loginUser)
+  if($lk -and $store.users.ContainsKey($lk) -and $store.snapshots.ContainsKey($lk)){
+    $acct = Build-AccountFromSnapshot $lk $store
+    [void](Write-AccountFile $script:accountPath $acct)
+    return $acct
+  }
+  if($cfg.loginUser){
+    $cfg.loginUser = ''
+    [void](Write-SettingsFile $script:settingsPath $cfg)
+  }
+  $cur = Read-AccountFile $script:accountPath
+  if(-not $cur.user){
+    return $cur
+  }
+  $def = Get-DefaultAccount
+  [void](Write-AccountFile $script:accountPath $def)
+  return $def
+}
+
 function Build-EffectiveWatch($acct){
   $list = @()
   if(-not $acct){ return $list }
@@ -296,6 +494,7 @@ function Initialize-DataDir {
   } catch {}
   if(-not (Test-Path $script:settingsPath)){ [void](Write-SettingsFile $script:settingsPath (Get-DefaultSettings)) }
   if(-not (Test-Path $script:accountPath)){ [void](Write-AccountFile $script:accountPath (Get-DefaultAccount)) }
+  if(-not (Test-Path $script:usersPath)){ [void](Write-UsersFile $script:usersPath (Get-DefaultUsersStore)) }
 }
 
 # ==================== 网络与解析（供 -FetchLoop 使用） ====================
@@ -496,60 +695,145 @@ function Read-BridgeRequest($stream){
   return @{ method = $method; path = $path; body = $body; tooBig = $false }
 }
 
-function Save-AccountPayload([string]$path, [string]$body){
-  try {
-    if(-not $body){ return $false }
-    $j = ConvertFrom-Json $body
-    if(-not $j){ return $false }
-    # 读取现有账户，保留本机设置的到价上下限与已有名称
-    $oldByCode = @{}
-    if(Test-Path $path){
-      try {
-        $cur = Normalize-Account (ConvertFrom-Json ([IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)))
-        foreach($w in @($cur.watchlist)){ $oldByCode[[string]$w.code] = $w }
-      } catch {}
+function Get-PetSessionPayload([string]$usersPath, [string]$settingsPath){
+  $store = Read-UsersFile $usersPath
+  $cfg = Read-SettingsFile $settingsPath
+  $loginKey = ConvertTo-UserKey ([string]$cfg.loginUser)
+  $active = $null
+  if($loginKey -and $store.users.ContainsKey($loginKey) -and $store.snapshots.ContainsKey($loginKey)){
+    $u = $store.users[$loginKey]
+    $snap = $store.snapshots[$loginKey]
+    $active = @{
+      key = $loginKey
+      user = @{ name = [string]$u.name; salt = [string]$u.salt; hash = [string]$u.hash; created = [long]$u.created }
+      account = @{ watchlist = $snap.watchlist; holdings = $snap.holdings; cash = [double]$snap.cash; updatedAt = [long]$snap.updatedAt }
     }
+  }
+  return @{ ok = $true; hasUsers = ($store.users.Count -gt 0); users = @($store.users.Keys); active = $active }
+}
+
+function Import-AccountsPayload([string]$usersPath, [string]$settingsPath, [string]$accountPath, [string]$body){
+  try {
+    if(-not $body){ return @{ ok = $false; error = 'bad_payload' } }
+    $j = ConvertFrom-Json $body
+    if(-not $j){ return @{ ok = $false; error = 'bad_payload' } }
+    $store = Read-UsersFile $usersPath
+    $wasEmpty = ($store.users.Count -eq 0)
+    $now = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
+    $added = 0
+    if($j.users){
+      foreach($p in $j.users.PSObject.Properties){
+        $u = $p.Value
+        if(-not $u -or -not $u.name -or -not $u.salt -or -not $u.hash){ continue }
+        $key = ConvertTo-UserKey ([string]$u.name)
+        if(-not $key -or $store.users.ContainsKey($key)){ continue }
+        $store.users[$key] = @{ name = [string]$u.name; salt = [string]$u.salt; hash = [string]$u.hash; created = [long](To-Num $u.created) }
+        $added++
+      }
+    }
+    if($store.users.Count -le 0){ return @{ ok = $false; error = 'no_users' } }
+    if($j.accounts){
+      foreach($p in $j.accounts.PSObject.Properties){
+        $key = ConvertTo-UserKey ([string]$p.Name)
+        if(-not $key){ continue }
+        if(-not $wasEmpty -and $store.snapshots.ContainsKey($key)){ continue }
+        if(-not $store.users.ContainsKey($key)){ continue }
+        $snap = Normalize-Snapshot $p.Value
+        $snap.updatedAt = $now
+        $snap.source = 'platform'
+        $store.snapshots[$key] = $snap
+      }
+    }
+    foreach($key in @($store.users.Keys)){
+      if(-not $store.snapshots.ContainsKey($key)){
+        $store.snapshots[$key] = @{ watchlist = @(); holdings = @{}; cash = 0.0; updatedAt = $now; source = 'platform' }
+      }
+    }
+    $cfg = Read-SettingsFile $settingsPath
+    $loginKey = ConvertTo-UserKey ([string]$cfg.loginUser)
+    $newActive = ''
+    if($wasEmpty -and $j.activeUser){
+      $ak = ConvertTo-UserKey ([string]$j.activeUser)
+      if($ak -and $store.users.ContainsKey($ak) -and $store.snapshots.ContainsKey($ak)){ $newActive = $ak }
+    }
+    $store.updatedAt = $now
+    $store.platformUser = ''
+    [void](Write-UsersFile $usersPath $store)
+    if($newActive){
+      $cfg.loginUser = $newActive
+      [void](Write-SettingsFile $settingsPath $cfg)
+      $acct = Build-AccountFromSnapshot $newActive $store
+      if($acct){ [void](Write-AccountFile $accountPath $acct) }
+      return @{ ok = $true; active = [string]$store.users[$newActive].name; added = $added }
+    }
+    $cur = ''
+    if($loginKey -and $store.users.ContainsKey($loginKey)){ $cur = [string]$store.users[$loginKey].name }
+    return @{ ok = $true; active = $cur; added = $added }
+  } catch { return @{ ok = $false; error = 'import_failed' } }
+}
+
+function Update-ActiveAccountPayload([string]$usersPath, [string]$settingsPath, [string]$accountPath, [string]$body){
+  try {
+    if(-not $body){ return @{ ok = $false; error = 'bad_payload' } }
+    $j = ConvertFrom-Json $body
+    if(-not $j -or -not $j.user){ return @{ ok = $false; error = 'bad_payload' } }
+    $store = Read-UsersFile $usersPath
+    $cfg = Read-SettingsFile $settingsPath
+    $loginKey = ConvertTo-UserKey ([string]$cfg.loginUser)
+    $sendKey = ConvertTo-UserKey ([string]$j.user)
+    if(-not $loginKey -or $sendKey -ne $loginKey -or -not $store.users.ContainsKey($loginKey)){ return @{ ok = $false; error = 'not_active' } }
+    $now = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
+    $oldSnap = $store.snapshots[$loginKey]
+    $oldByCode = @{}
+    if($oldSnap){ foreach($ow in @($oldSnap.watchlist)){ $oldByCode[[string]$ow.code] = $ow } }
     $wl = @()
+    $seen = @{}
     foreach($w in @($j.watchlist)){
       if(-not $w){ continue }
-      $c = ([string]$w.code).Trim()
-      if($c -notmatch '^\d{6}$'){ continue }
+      $c = ConvertTo-PlainCode ([string]$w.code)
+      if($c -notmatch '^\d{6}$' -or $seen.ContainsKey($c)){ continue }
+      $seen[$c] = $true
       $nm = ([string]$w.name).Trim()
       if($nm.Length -gt 24){ $nm = $nm.Substring(0, 24) }
       $hi = 0.0; $lo = 0.0
-      if($oldByCode.ContainsKey($c)){
-        $hi = [double]$oldByCode[$c].alertHigh
-        $lo = [double]$oldByCode[$c].alertLow
-        if(-not $nm){ $nm = [string]$oldByCode[$c].name }
+      $oc = $oldByCode[$c]
+      if($oc){
+        $hi = [double]$oc.alertHigh
+        $lo = [double]$oc.alertLow
+        if(-not $nm){ $nm = [string]$oc.name }
       }
       $wl += @{ code = $c; name = $nm; alertHigh = $hi; alertLow = $lo }
       if($wl.Count -ge 60){ break }
     }
-    if($wl.Count -le 0){ return $false }
     $hold = @{}
     if($j.holdings){
       foreach($p in $j.holdings.PSObject.Properties){
-        if($p.Name -notmatch '^\d{6}$'){ continue }
+        $c = ConvertTo-PlainCode ([string]$p.Name)
+        if($c -notmatch '^\d{6}$'){ continue }
         $qty = To-Num $p.Value.qty
         $cost = To-Num $p.Value.cost
-        if($qty -gt 0){ $hold[$p.Name] = @{ qty = $qty; cost = $cost } }
+        if($qty -gt 0){ $hold[$c] = @{ qty = $qty; cost = $cost } }
       }
     }
-    $user = ([string]$j.user).Trim()
-    if($user.Length -gt 20){ $user = $user.Substring(0, 20) }
-    $acct = @{
-      user = $user
-      source = 'platform'
-      updatedAt = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
-      watchlist = $wl
-      holdings = $hold
-      cash = (To-Num $j.cash)
-    }
-    return (Write-AccountFile $path $acct)
-  } catch { return $false }
+    $src = 'platform'
+    if($oldSnap -and $oldSnap.source){ $src = [string]$oldSnap.source }
+    $store.snapshots[$loginKey] = @{ watchlist = $wl; holdings = $hold; cash = (To-Num $j.cash); updatedAt = $now; source = $src }
+    $store.updatedAt = $now
+    [void](Write-UsersFile $usersPath $store)
+    $acct = Build-AccountFromSnapshot $loginKey $store
+    if(-not $acct){ return @{ ok = $false; error = 'no_account' } }
+    if(-not (Write-AccountFile $accountPath $acct)){ return @{ ok = $false; error = 'write_failed' } }
+    return @{ ok = $true; updatedAt = $now }
+  } catch { return @{ ok = $false; error = 'update_failed' } }
 }
 
-function Run-BridgeLoop([string]$AccountFile, [int]$Port){
+function Send-BridgeJson($stream, [int]$code, [string]$status, $obj){
+  $json = ConvertTo-Json -InputObject $obj -Depth 10 -Compress
+  if(-not $json){ $json = '{}' }
+  Send-BridgeResponse $stream $code $status $json
+}
+
+function Run-BridgeLoop([string]$AccountFile, [string]$SettingsFile, [string]$UsersFile, [int]$Port){
   $listener = $null
   $tries = 0
   while(-not $listener -and $tries -lt 5){
@@ -576,11 +860,23 @@ function Run-BridgeLoop([string]$AccountFile, [int]$Port){
           Send-BridgeResponse $stream 413 'Payload Too Large' '{"ok":false,"error":"too_large"}'
         } elseif($req.method -eq 'OPTIONS'){
           Send-BridgeResponse $stream 204 'No Content' ''
-        } elseif($req.method -eq 'POST' -and ($req.path -eq '/sync' -or $req.path -eq '/')){
-          if(Save-AccountPayload $AccountFile $req.body){
+        } elseif($req.method -eq 'GET' -and $req.path -eq '/session'){
+          Send-BridgeJson $stream 200 'OK' (Get-PetSessionPayload $UsersFile $SettingsFile)
+        } elseif($req.method -eq 'POST' -and $req.path -eq '/account'){
+          $r = Update-ActiveAccountPayload $UsersFile $SettingsFile $AccountFile $req.body
+          if($r.ok){
+            Write-PetLog 'bridge: account updated'
             Send-BridgeResponse $stream 200 'OK' '{"ok":true}'
           } else {
-            Send-BridgeResponse $stream 400 'Bad Request' '{"ok":false,"error":"bad_payload"}'
+            Send-BridgeJson $stream 409 'Conflict' $r
+          }
+        } elseif($req.method -eq 'POST' -and $req.path -eq '/import'){
+          $r = Import-AccountsPayload $UsersFile $SettingsFile $AccountFile $req.body
+          if($r.ok){
+            Write-PetLog 'bridge: import accounts'
+            Send-BridgeJson $stream 200 'OK' $r
+          } else {
+            Send-BridgeJson $stream 409 'Conflict' $r
           }
         } elseif($req.method -eq 'GET' -and $req.path -eq '/ping'){
           Send-BridgeResponse $stream 200 'OK' '{"ok":true,"app":"dingpantai-pet"}'
@@ -724,7 +1020,7 @@ if($FetchOnce){
   exit 0
 }
 if($BridgeLoop){
-  Run-BridgeLoop -AccountFile $script:accountPath -Port $Port
+  Run-BridgeLoop -AccountFile $script:accountPath -SettingsFile $script:settingsPath -UsersFile $script:usersPath -Port $Port
   exit 0
 }
 
@@ -772,6 +1068,9 @@ $xaml = @'
       <MenuItem x:Name="MenuItemToggle" Header="收起 / 展开行情"/>
       <MenuItem x:Name="MenuItemRefresh" Header="立即刷新"/>
       <MenuItem x:Name="MenuItemSettings" Header="设置…"/>
+      <Separator/>
+      <MenuItem x:Name="MenuItemLogin" Header="账户登录 / 切换…"/>
+      <MenuItem x:Name="MenuItemLogout" Header="退出登录" Visibility="Collapsed"/>
       <Separator/>
       <MenuItem x:Name="MenuItemOpenApp" Header="打开盯盘台"/>
       <MenuItem x:Name="MenuItemHide" Header="隐藏桌宠（托盘可恢复）"/>
@@ -933,10 +1232,11 @@ if(-not $script:petScale -or -not $script:petShift){
 
 # 运行时状态
 $script:cfg = Read-SettingsFile $script:settingsPath
-$script:acct = Read-AccountFile $script:accountPath
+$script:acct = Resolve-StartupAccount
 $script:effWatch = Build-EffectiveWatch $script:acct
 $script:acctSig = ''
 $script:acctMtime = [DateTime]::MinValue
+$script:settingsMtime = [DateTime]::MinValue
 $script:acctAnnounced = $false
 $script:watchRefs = @{}
 $script:idxRefs = @()
@@ -970,6 +1270,11 @@ $script:tray = $null
 $script:trayIcon = $null
 $script:trayBmp = $null
 $script:settingsOpen = $false
+$script:loginOpen = $false
+$script:loginWin = $null
+$script:loginEls = @{}
+$script:loginMode = 'login'
+$script:debugKeepVisible = [bool]($AutoOpenSettings -or $AutoOpenLogin -or $AutoLoginUser -or $AutoRegisterUser -or $AutoLogout)
 $script:setWin = $null
 $script:setEls = @{}
 $script:setRows = @()
@@ -1086,20 +1391,19 @@ function Set-Cooldown([string]$key){
   $script:cooldowns[$key] = Get-Date
 }
 
-# ==================== 账户视图（本机 account.json；平台同步时由桥接子进程更新） ====================
+# ==================== 账户视图（本机 account.json；平台经桥接回写） ====================
 function Update-WatchHeader {
   try {
     $user = ([string]$script:acct.user).Trim()
-    $title = '自选 / 持仓'
+    $title = '自选 / 持仓 · 未登录'
     if($user){ $title = '自选 / 持仓 · ' + $user }
     Set-Text $script:els['WatchTitle'] $title
     if($script:els['WatchTitle']){
-      $tip = '本机自选'
-      if([string]$script:acct.source -eq 'platform'){ $tip = '平台同步' }
-      try {
-        $ms = [long]$script:acct.updatedAt
-        if($ms -gt 0){ $tip += ' · ' + [DateTimeOffset]::FromUnixTimeMilliseconds($ms).LocalDateTime.ToString('HH:mm') }
-      } catch {}
+      if($user){
+        $tip = '点击切换账户'
+      } else {
+        $tip = '点击登录 / 注册'
+      }
       $script:els['WatchTitle'].ToolTip = $tip
     }
   } catch {}
@@ -1129,8 +1433,8 @@ function Apply-AccountData($acct, [switch]$Silent){
   $switched = ($user -ne $prevUser) -or ($src -ne $prevSrc)
   if($src -eq 'platform' -and ((!$script:acctAnnounced) -or $switched)){
     $script:acctAnnounced = $true
-    $msg = '已同步平台账户'
-    if($user){ $msg = '已同步账户「' + $user + '」' }
+    $msg = '账户已更新'
+    if($user){ $msg = '已切换到账户「' + $user + '」' }
     Show-Bubble $msg 3 -Calm
   }
 }
@@ -1534,7 +1838,18 @@ function Tick-All {
     }
   } catch {}
   Update-TradingVisibility
-  # 账户同步文件
+  # 设置文件变更（登录/导入由桥接写入）
+  try {
+    if(Test-Path $script:settingsPath){
+      $sfi = Get-Item $script:settingsPath -ErrorAction Stop
+      if($sfi.LastWriteTimeUtc -ne $script:settingsMtime){
+        $script:settingsMtime = $sfi.LastWriteTimeUtc
+        $script:cfg = Read-SettingsFile $script:settingsPath
+        Update-MenuLabels
+      }
+    }
+  } catch {}
+  # 账户文件（桥接导入或平台回写）
   Load-AccountFile
   # 1) 读取数据文件
   try {
@@ -1623,6 +1938,7 @@ function Save-Shot([string]$path){
   try {
     $target = $script:win
     if($script:settingsOpen -and $script:setWin){ $target = $script:setWin }
+    elseif($script:loginOpen -and $script:loginWin){ $target = $script:loginWin }
     $w = [int][Math]::Ceiling($target.ActualWidth)
     $h = [int][Math]::Ceiling($target.ActualHeight)
     if($w -lt 1 -or $h -lt 1){ return }
@@ -1762,6 +2078,11 @@ function Update-MenuLabels {
     if($m){ $m.Header = ('打开盯盘台  ' + [string]$h.openApp) }
     $m = $script:win.FindName('MenuItemHide')
     if($m){ $m.Header = ('隐藏桌宠  ' + [string]$h.togglePet) }
+    $m = $script:win.FindName('MenuItemLogout')
+    if($m){
+      if($script:cfg.loginUser){ $m.Visibility = [System.Windows.Visibility]::Visible }
+      else { $m.Visibility = [System.Windows.Visibility]::Collapsed }
+    }
   } catch {}
 }
 
@@ -1791,6 +2112,7 @@ function Toggle-PetVisibility {
 
 function Update-TradingVisibility {
   try {
+    if($script:debugKeepVisible){ return }
     if(-not $script:cfg.autoHide){
       if($script:offHourHidden){
         $script:offHourHidden = $false
@@ -1897,6 +2219,9 @@ function Initialize-Tray {
     $mi2 = New-Object System.Windows.Forms.ToolStripMenuItem('设置…')
     $mi2.Add_Click({ Open-Settings })
     [void]$menu.Items.Add($mi2)
+    $miLogin = New-Object System.Windows.Forms.ToolStripMenuItem('账户登录…')
+    $miLogin.Add_Click({ Open-Login })
+    [void]$menu.Items.Add($miLogin)
     $mi3 = New-Object System.Windows.Forms.ToolStripMenuItem('立即刷新')
     $mi3.Add_Click({ Invoke-Refresh })
     [void]$menu.Items.Add($mi3)
@@ -2432,6 +2757,7 @@ function Reset-SettingsDefault {
     if($script:lastData){ Apply-Data $script:lastData }
     Register-AllHotkeys
     [void](Set-AutoStart ([bool]$script:cfg.autoStart))
+    Update-MenuLabels
     Populate-SettingsUI
     Show-SetMsg '已恢复默认'
     Write-PetLog 'settings reset default'
@@ -2512,6 +2838,7 @@ function Save-SettingsFromUI {
       hotkeys = $hk
       autoStart = [bool]$e['SetAutoStart'].IsChecked
       autoHide = [bool]$e['SetAutoHide'].IsChecked
+      loginUser = [string]$script:cfg.loginUser
       indexes = $idx
     }
     $now = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
@@ -2520,6 +2847,7 @@ function Save-SettingsFromUI {
     $acct = @{ user = $user; source = $src; updatedAt = $now; watchlist = $wl; holdings = $hold; cash = [double]$script:acct.cash }
     if(-not (Write-SettingsFile $script:settingsPath $cfg)){ Show-SetMsg '写入 settings.json 失败，请检查数据目录权限' -Err; return }
     if(-not (Write-AccountFile $script:accountPath $acct)){ Show-SetMsg '写入 account.json 失败，请检查数据目录权限' -Err; return }
+    Save-ActiveSnapshot $acct
     $script:cfg = Read-SettingsFile $script:settingsPath
     $script:acct = Read-AccountFile $script:accountPath
     try { $script:acctMtime = (Get-Item $script:accountPath).LastWriteTimeUtc } catch {}
@@ -2528,6 +2856,7 @@ function Save-SettingsFromUI {
     Build-IndexCells
     if($script:lastData){ Apply-Data $script:lastData }
     Register-AllHotkeys
+    Update-MenuLabels
     $autoOk = Set-AutoStart ([bool]$script:cfg.autoStart)
     if(-not $autoOk){ Show-SetMsg '开机自启设置失败' -Err; Write-PetLog 'autostart failed'; return }
     Update-TradingVisibility
@@ -2537,6 +2866,260 @@ function Save-SettingsFromUI {
   } catch {
     Show-SetMsg ('保存失败：' + $_.Exception.Message) -Err
     Write-PetLog ('settings save error: ' + $_.Exception.Message)
+  }
+}
+
+# ==================== 账户登录 ====================
+$script:loginXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="账户登录" Width="380" SizeToContent="Height"
+        WindowStartupLocation="CenterScreen" Background="#F2F5FA"
+        FontFamily="Microsoft YaHei UI" TextOptions.TextFormattingMode="Display"
+        Topmost="True" ShowInTaskbar="True" ResizeMode="NoResize">
+  <Window.Resources>
+    <Style TargetType="Button">
+      <Setter Property="Height" Value="30"/>
+      <Setter Property="Padding" Value="12,0"/>
+      <Setter Property="Background" Value="#FFFFFF"/>
+      <Setter Property="BorderBrush" Value="#D8E0EC"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+  </Window.Resources>
+  <StackPanel>
+    <Border Background="#0F1B2D" Padding="18,12">
+      <StackPanel>
+        <TextBlock Text="账户登录" Foreground="#FFFFFF" FontSize="15" FontWeight="Bold"/>
+        <TextBlock Text="桌宠本机账户" Foreground="#9FB0C8" FontSize="10.5" Margin="0,3,0,0"/>
+      </StackPanel>
+    </Border>
+    <Border Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Margin="16,14,16,0" Padding="14,12">
+      <StackPanel>
+        <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+          <Button x:Name="LoginModeLogin" Content="登录" Width="62" Height="26" Padding="0" BorderThickness="0"/>
+          <Button x:Name="LoginModeReg" Content="注册" Width="62" Height="26" Padding="0" BorderThickness="0" Margin="8,0,0,0"/>
+        </StackPanel>
+        <TextBlock Text="账号" Foreground="#475569" FontSize="11" Margin="0,0,0,4"/>
+        <ComboBox x:Name="LoginUser" Height="30" FontSize="12" IsEditable="True"/>
+        <TextBlock Text="密码" Foreground="#475569" FontSize="11" Margin="0,10,0,4"/>
+        <PasswordBox x:Name="LoginPwd" Height="30" FontSize="12" Padding="6,4"/>
+        <StackPanel x:Name="LoginPwd2Wrap" Visibility="Collapsed">
+          <TextBlock Text="确认密码" Foreground="#475569" FontSize="11" Margin="0,10,0,4"/>
+          <PasswordBox x:Name="LoginPwd2" Height="30" FontSize="12" Padding="6,4"/>
+        </StackPanel>
+        <TextBlock x:Name="LoginMsg" Foreground="#D97706" FontSize="11" Margin="0,8,0,0" TextWrapping="Wrap" MinHeight="16"/>
+      </StackPanel>
+    </Border>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="16,12,16,14">
+      <Button x:Name="LoginCancel" Content="取消" Width="74" IsCancel="True"/>
+      <Button x:Name="LoginSubmit" Content="登录" Width="86" IsDefault="True" Background="#2563EB" Foreground="White" BorderBrush="#2563EB" FontWeight="SemiBold" Margin="8,0,0,0"/>
+    </StackPanel>
+  </StackPanel>
+</Window>
+'@
+
+function Activate-PetUser([string]$key){
+  try {
+    $cfg = Read-SettingsFile $script:settingsPath
+    $cfg.loginUser = $key
+    [void](Write-SettingsFile $script:settingsPath $cfg)
+    $script:cfg = $cfg
+    $store = Read-UsersFile $script:usersPath
+    $acct = Build-AccountFromSnapshot $key $store
+    if(-not $acct){ return $false }
+    $script:acctSig = ''
+    [void](Write-AccountFile $script:accountPath $acct)
+    try { $script:acctMtime = (Get-Item $script:accountPath).LastWriteTimeUtc } catch {}
+    Apply-AccountData $acct -Silent
+    Update-MenuLabels
+    return $true
+  } catch { return $false }
+}
+
+function Invoke-PetLogin([string]$userName, [string]$password, [switch]$Silent){
+  $name = ([string]$userName).Trim()
+  if(-not $name -or -not $password){ return @{ ok = $false; error = '请输入账号和密码' } }
+  $store = Read-UsersFile $script:usersPath
+  if($store.users.Count -le 0){ return @{ ok = $false; error = '暂无账户，请先注册' } }
+  $key = ConvertTo-UserKey $name
+  $entry = $null
+  if($store.users.ContainsKey($key)){
+    $entry = $store.users[$key]
+  } else {
+    foreach($k in @($store.users.Keys)){
+      if(([string]$store.users[$k].name) -ieq $name){ $key = [string]$k; $entry = $store.users[$k]; break }
+    }
+  }
+  if(-not $entry){ return @{ ok = $false; error = '账户不存在' } }
+  if(-not (Test-UserPassword $entry $password)){ return @{ ok = $false; error = '密码不正确' } }
+  if(-not (Activate-PetUser $key)){ return @{ ok = $false; error = '账户数据读取失败' } }
+  Write-PetLog ('login: ' + $key)
+  if(-not $Silent){ Show-Bubble ('已登录：' + [string]$entry.name) 2.5 -Calm }
+  return @{ ok = $true; name = [string]$entry.name }
+}
+
+function Invoke-PetRegister([string]$userName, [string]$password, [string]$password2, [switch]$Silent){
+  $name = ([string]$userName).Trim()
+  if($name.Length -lt 2 -or $name.Length -gt 20){ return @{ ok = $false; error = '账号需 2-20 个字符' } }
+  if(-not $password -or $password.Length -lt 6){ return @{ ok = $false; error = '密码至少 6 位' } }
+  if($password -ne $password2){ return @{ ok = $false; error = '两次密码不一致' } }
+  $store = Read-UsersFile $script:usersPath
+  $key = ConvertTo-UserKey $name
+  if($store.users.ContainsKey($key)){ return @{ ok = $false; error = '账号已存在' } }
+  $salt = ''
+  try {
+    $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+    $bytes = New-Object byte[] 16
+    $rng.GetBytes($bytes)
+    $rng.Dispose()
+    $salt = ([BitConverter]::ToString($bytes) -replace '-', '').ToLower()
+  } catch {}
+  if(-not $salt){ return @{ ok = $false; error = '生成密码盐失败' } }
+  $hash = Get-Pbkdf2Hex $password $salt
+  if(-not $hash){ return @{ ok = $false; error = '密码加密失败' } }
+  $now = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
+  $store.users[$key] = @{ name = $name; salt = $salt; hash = $hash; created = $now }
+  $def = Get-DefaultAccount
+  $store.snapshots[$key] = @{ watchlist = $def.watchlist; holdings = @{}; cash = [double]$def.cash; updatedAt = $now; source = 'local' }
+  $store.updatedAt = $now
+  if(-not (Write-UsersFile $script:usersPath $store)){ return @{ ok = $false; error = '写入账户失败' } }
+  if(-not (Activate-PetUser $key)){ return @{ ok = $false; error = '账户激活失败' } }
+  Write-PetLog ('register: ' + $key)
+  if(-not $Silent){ Show-Bubble ('已注册并登录：' + $name) 2.5 -Calm }
+  return @{ ok = $true; name = $name }
+}
+
+function Invoke-PetLogout {
+  try {
+    $cfg = Read-SettingsFile $script:settingsPath
+    $cfg.loginUser = ''
+    [void](Write-SettingsFile $script:settingsPath $cfg)
+    $script:cfg = $cfg
+    $def = Get-DefaultAccount
+    $script:acctSig = ''
+    [void](Write-AccountFile $script:accountPath $def)
+    try { $script:acctMtime = (Get-Item $script:accountPath).LastWriteTimeUtc } catch {}
+    Apply-AccountData $def -Silent
+    Update-MenuLabels
+    Write-PetLog 'logout'
+    Show-Bubble '已退出登录' 2 -Calm
+  } catch {}
+}
+
+function Set-LoginMode([string]$mode){
+  try {
+    if($mode -ne 'reg'){ $mode = 'login' }
+    $script:loginMode = $mode
+    $e = $script:loginEls
+    if($e['Pwd2Wrap']){
+      if($mode -eq 'reg'){ $e['Pwd2Wrap'].Visibility = [System.Windows.Visibility]::Visible }
+      else { $e['Pwd2Wrap'].Visibility = [System.Windows.Visibility]::Collapsed }
+    }
+    if($e['Submit']){
+      if($mode -eq 'reg'){ $e['Submit'].Content = '注册并登录' }
+      else { $e['Submit'].Content = '登录' }
+    }
+    $activeBg = New-Brush '#2563EB'
+    $activeFg = New-Brush '#FFFFFF'
+    $idleBg = New-Brush '#F1F5F9'
+    $idleFg = New-Brush '#64748B'
+    if($e['ModeLogin']){
+      if($mode -eq 'login'){ $e['ModeLogin'].Background = $activeBg; $e['ModeLogin'].Foreground = $activeFg }
+      else { $e['ModeLogin'].Background = $idleBg; $e['ModeLogin'].Foreground = $idleFg }
+    }
+    if($e['ModeReg']){
+      if($mode -eq 'reg'){ $e['ModeReg'].Background = $activeBg; $e['ModeReg'].Foreground = $activeFg }
+      else { $e['ModeReg'].Background = $idleBg; $e['ModeReg'].Foreground = $idleFg }
+    }
+    if($e['Msg']){ $e['Msg'].Text = '' }
+  } catch {}
+}
+
+function Submit-PetLoginDialog {
+  try {
+    $cb = $script:loginEls['User']
+    $pwd = $script:loginEls['Pwd']
+    $pwd2 = $script:loginEls['Pwd2']
+    $msg = $script:loginEls['Msg']
+    $u = ''
+    if($cb){ $u = ([string]$cb.Text).Trim() }
+    $p = ''
+    if($pwd){ $p = [string]$pwd.Password }
+    $p2 = ''
+    if($pwd2){ $p2 = [string]$pwd2.Password }
+    if($script:loginMode -eq 'reg'){
+      $res = Invoke-PetRegister $u $p $p2
+    } else {
+      $res = Invoke-PetLogin $u $p
+    }
+    if($res.ok){ try { $script:loginWin.Close() } catch {} }
+    elseif($msg){ $msg.Text = [string]$res.error }
+  } catch {}
+}
+
+function Open-Login {
+  if($script:loginOpen){
+    try { if($script:loginWin){ $script:loginWin.Activate() } } catch {}
+    return
+  }
+  try {
+    $script:cfg = Read-SettingsFile $script:settingsPath
+    $store = Read-UsersFile $script:usersPath
+    $x = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml]$script:loginXaml)))
+    $script:loginWin = $x
+    $script:loginEls = @{
+      User = $x.FindName('LoginUser')
+      Pwd = $x.FindName('LoginPwd')
+      Pwd2 = $x.FindName('LoginPwd2')
+      Pwd2Wrap = $x.FindName('LoginPwd2Wrap')
+      Msg = $x.FindName('LoginMsg')
+      ModeLogin = $x.FindName('LoginModeLogin')
+      ModeReg = $x.FindName('LoginModeReg')
+      Submit = $x.FindName('LoginSubmit')
+    }
+    $cb = $script:loginEls['User']
+    $msg = $script:loginEls['Msg']
+    $names = @()
+    foreach($k in @($store.users.Keys | Sort-Object)){ $names += [string]$store.users[$k].name }
+    if($cb){
+      foreach($n in $names){ [void]$cb.Items.Add($n) }
+      $curKey = ConvertTo-UserKey ([string]$script:cfg.loginUser)
+      if($curKey -and $store.users.ContainsKey($curKey)){ $cb.Text = [string]$store.users[$curKey].name }
+      elseif($names.Count -gt 0){ $cb.SelectedIndex = 0 }
+    }
+    $script:loginOpen = $true
+    if($names.Count -le 0){
+      Set-LoginMode 'reg'
+      if($msg){ $msg.Text = '首次使用请注册账户' }
+    } else {
+      Set-LoginMode 'login'
+    }
+    $btn = $script:loginEls['ModeLogin']
+    if($btn){ $btn.Add_Click({ Set-LoginMode 'login' }) }
+    $btn = $script:loginEls['ModeReg']
+    if($btn){ $btn.Add_Click({ Set-LoginMode 'reg' }) }
+    $btn = $script:loginEls['Submit']
+    if($btn){ $btn.Add_Click({ Submit-PetLoginDialog }) }
+    $btn = $x.FindName('LoginCancel')
+    if($btn){ $btn.Add_Click({ try { $script:loginWin.Close() } catch {} }) }
+    foreach($pk in @('Pwd', 'Pwd2')){
+      $pe = $script:loginEls[$pk]
+      if($pe){
+        $pe.Add_KeyDown({
+          param($s, $e)
+          if($e.Key -eq [System.Windows.Input.Key]::Return){ Submit-PetLoginDialog; $e.Handled = $true }
+        })
+      }
+    }
+    $x.Add_Closed({ $script:loginOpen = $false; $script:loginWin = $null; $script:loginEls = @{} })
+    Write-PetLog 'login dialog opened'
+    [void]$x.ShowDialog()
+  } catch {
+    $script:loginOpen = $false
+    Write-PetLog ('login open error: ' + $_.Exception.Message)
   }
 }
 
@@ -2608,6 +3191,14 @@ if($pSwitch){
   })
 }
 
+# 标题：点击登录 / 切换账户
+$titleEl = $script:els['WatchTitle']
+if($titleEl){
+  $titleEl.Cursor = [System.Windows.Input.Cursors]::Hand
+  $titleEl.Add_MouseLeftButtonDown({ param($s, $e); $e.Handled = $true })
+  $titleEl.Add_MouseLeftButtonUp({ param($s, $e); $e.Handled = $true; Open-Login })
+}
+
 # 左键：拖动或点击（未移动则说话）
 $script:win.Add_MouseLeftButtonDown({
   param($s, $e)
@@ -2634,7 +3225,7 @@ $script:win.Add_Loaded({
     $script:anchorBottom = $true
     Start-Breathe
     if($script:hwnd -eq [IntPtr]::Zero){ Initialize-Hotkeys }
-    if($script:cfg.autoHide -and -not (Test-IsTradingTime) -and -not $AutoOpenSettings){
+    if($script:cfg.autoHide -and -not (Test-IsTradingTime) -and -not $script:debugKeepVisible){
       $script:offHourHidden = $true
       try { $script:win.Hide() } catch {}
       Write-PetLog 'off-hours hidden'
@@ -2682,6 +3273,10 @@ try {
   if($mi){ $mi.Add_Click({ Invoke-Refresh }) }
   $mi = $script:win.FindName('MenuItemSettings')
   if($mi){ $mi.Add_Click({ Open-Settings }) }
+  $mi = $script:win.FindName('MenuItemLogin')
+  if($mi){ $mi.Add_Click({ Open-Login }) }
+  $mi = $script:win.FindName('MenuItemLogout')
+  if($mi){ $mi.Add_Click({ Invoke-PetLogout }) }
   $mi = $script:win.FindName('MenuItemOpenApp')
   if($mi){ $mi.Add_Click({ Open-PlatformPage }) }
   $mi = $script:win.FindName('MenuItemHide')
@@ -2714,9 +3309,46 @@ if($AutoClose -gt 0){
   $closeTimer.Add_Tick({
     $closeTimer.Stop()
     try { if($script:settingsOpen -and $script:setWin){ $script:setWin.Close() } } catch {}
+    try { if($script:loginOpen -and $script:loginWin){ $script:loginWin.Close() } } catch {}
     try { $script:win.Close() } catch {}
   })
   $closeTimer.Start()
+}
+if($AutoLoginUser){
+  $autoLoginTimer = New-Object System.Windows.Threading.DispatcherTimer
+  $autoLoginTimer.Interval = [TimeSpan]::FromMilliseconds(1500)
+  $autoLoginTimer.Add_Tick({
+    $autoLoginTimer.Stop()
+    try { $r = Invoke-PetLogin $AutoLoginUser $AutoLoginPass -Silent; if($r.ok){ Write-PetLog 'autologin: ok' } else { Write-PetLog ('autologin: fail ' + [string]$r.error) } } catch { Write-PetLog ('autologin: error ' + $_.Exception.Message) }
+  })
+  $autoLoginTimer.Start()
+}
+if($AutoRegisterUser){
+  $autoRegTimer = New-Object System.Windows.Threading.DispatcherTimer
+  $autoRegTimer.Interval = [TimeSpan]::FromMilliseconds(1500)
+  $autoRegTimer.Add_Tick({
+    $autoRegTimer.Stop()
+    try { $r = Invoke-PetRegister $AutoRegisterUser $AutoRegisterPass $AutoRegisterPass -Silent; if($r.ok){ Write-PetLog 'autoregister: ok' } else { Write-PetLog ('autoregister: fail ' + [string]$r.error) } } catch { Write-PetLog ('autoregister: error ' + $_.Exception.Message) }
+  })
+  $autoRegTimer.Start()
+}
+if($AutoLogout){
+  $autoLogoutTimer = New-Object System.Windows.Threading.DispatcherTimer
+  $autoLogoutTimer.Interval = [TimeSpan]::FromMilliseconds(1500)
+  $autoLogoutTimer.Add_Tick({
+    $autoLogoutTimer.Stop()
+    try { Invoke-PetLogout; Write-PetLog 'autologout: done' } catch {}
+  })
+  $autoLogoutTimer.Start()
+}
+if($AutoOpenLogin){
+  $loginOpenTimer = New-Object System.Windows.Threading.DispatcherTimer
+  $loginOpenTimer.Interval = [TimeSpan]::FromMilliseconds(1500)
+  $loginOpenTimer.Add_Tick({
+    $loginOpenTimer.Stop()
+    try { Open-Login } catch {}
+  })
+  $loginOpenTimer.Start()
 }
 if($AutoOpenSettings){
   $setOpenTimer = New-Object System.Windows.Threading.DispatcherTimer

@@ -180,6 +180,10 @@ function fail(msg){
 $('#lgForm').addEventListener('submit', function(e){
   e.preventDefault();
   if(busy) return;
+  if(window.DP_PET && window.DP_PET.running && !window.DP_PET.active){
+    elErr.textContent = '请先在桌宠登录或注册账户';
+    return;
+  }
   elErr.textContent = '';
   var name = elUser.value.trim();
   var pwd = elPwd.value;
@@ -213,6 +217,9 @@ $('#lgForm').addEventListener('submit', function(e){
   }
 });
 setMode(mode);
+if(window.DP_PET && window.DP_PET.running && !window.DP_PET.active && elErr){
+  elErr.textContent = '请先在桌宠登录或注册账户';
+}
 
 /* ==================== 账户菜单 / 修改密码 ==================== */
 var chip = $('#userChip'), pop = $('#userPop');

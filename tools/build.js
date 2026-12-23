@@ -11,6 +11,7 @@ function insert(html, marker, content) {
 
 const tpl = read('src/index.template.html');
 const css = read('src/app.css');
+const petBoot = read('src/pet-boot.js');
 const account = read('src/account.js');
 const appDir = path.join(root, 'src/app');
 const appFiles = fs.readdirSync(appDir).filter(f => f.endsWith('.js')).sort();
@@ -30,6 +31,7 @@ if(tpl.indexOf('盯盘台 v' + version) < 0) {
 }
 
 try {
+  new Function(petBoot);
   new Function(account);
   new Function(app);
 } catch (e) {
@@ -38,9 +40,10 @@ try {
 }
 
 let out = insert(tpl, '/*__BUILD_CSS__*/', css);
+out = insert(out, '/*__BUILD_PET__*/', petBoot);
 out = insert(out, '/*__BUILD_ACCOUNT__*/', account);
 out = insert(out, '/*__BUILD_APP__*/', app);
-if(/__BUILD_(CSS|ACCOUNT|APP)__/.test(out)) {
+if(/__BUILD_(CSS|PET|ACCOUNT|APP)__/.test(out)) {
   console.error('构建结果仍包含未替换的占位符');
   process.exit(1);
 }
