@@ -2,105 +2,67 @@
   [switch]$FetchLoop,
   [switch]$FetchOnce,
   [switch]$BridgeLoop,
-  [string]$DataFile = '',
-  [string]$ConfigFile = '',
-  [string]$AccountFile = '',
+  [string]$DataDir = '',
   [int]$Port = 17321,
   [double]$AutoClose = 0,
-  [string]$Shot = ''
+  [string]$Shot = '',
+  [switch]$AutoOpenSettings,
+  [switch]$AutoSaveSettings,
+  [int]$SettingsTab = 0
 )
 
 # ==================== 盯盘桌宠（Windows 独立桌面小工具） ====================
 # 运行环境：Windows PowerShell 5.1（系统自带，无需安装任何依赖）
-# 玩法：双击「启动桌宠.bat」；拖动移动，点击说话，右键菜单可编辑配置 / 打开盯盘台 / 退出
+# 玩法：双击「启动桌宠.bat」；拖动移动，点击说话；右键菜单 / 托盘图标 / 全局快捷键 可打开设置、刷新、隐藏、退出
+# 数据目录：%LOCALAPPDATA%\DingPaiTai（可用 -DataDir 指定）
+#   settings.json   界面参数：刷新间隔、指数、提醒开关与阈值、快捷键、开机自启
+#   account.json    本机账户：账户名、自选（代码 / 名称 / 到价上下限）、持仓（数量 / 成本）
+#   state.json      窗口位置与收起状态
+#   cache\pet-data.json  行情缓存（数据子进程写、界面读）
 # 架构：本脚本承担三个角色
-#   1) -FetchLoop 拉数据模式：隐藏子进程循环拉取腾讯行情 + 东财涨跌分布 / 涨跌停，写入临时 JSON
-#   2) -BridgeLoop 账户桥接模式：监听本机 127.0.0.1:17321，接收盯盘台页面推送的当前账户自选 / 持仓，写入 pet-account.json
-#   3) 默认 UI 模式：WPF 透明置顶窗口，读临时 JSON 渲染桌宠、自选/持仓、大盘情绪与提醒气泡
+#   1) -FetchLoop 拉数据模式：隐藏子进程循环拉取腾讯行情 + 东财涨跌分布 / 涨跌停，写入缓存 JSON
+#   2) -BridgeLoop 账户桥接模式：监听本机 127.0.0.1:17321，接收盯盘台页面推送的当前账户，合并进 account.json（保留到价设置）
+#   3) 默认 UI 模式：WPF 透明置顶窗口 + 设置窗口 + 托盘图标 + 全局快捷键
 # ====================
 
 $script:RootDir = $PSScriptRoot
 if(-not $script:RootDir){ $script:RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
-if(-not $DataFile){ $DataFile = Join-Path $env:TEMP 'dingpantai-pet-data.json' }
-if(-not $ConfigFile){ $ConfigFile = Join-Path $script:RootDir 'pet-config.json' }
-if(-not $AccountFile){ $AccountFile = Join-Path $script:RootDir 'pet-account.json' }
-$script:dataFile = $DataFile
-$script:configPath = $ConfigFile
-$script:accountPath = $AccountFile
-$script:statePath = Join-Path $script:RootDir 'pet-state.json'
+$script:defaultDataDir = Join-Path $env:LOCALAPPDATA 'DingPaiTai'
+if($DataDir){ $script:DataDir = $DataDir } else { $script:DataDir = $script:defaultDataDir }
+$script:dataFile = Join-Path $script:DataDir 'cache\pet-data.json'
+$script:settingsPath = Join-Path $script:DataDir 'settings.json'
+$script:accountPath = Join-Path $script:DataDir 'account.json'
+$script:statePath = Join-Path $script:DataDir 'state.json'
+$script:refreshFlag = Join-Path $script:DataDir 'refresh.flag'
+$script:logPath = Join-Path $script:DataDir 'logs\pet.log'
 
 # 让 TLS 1.2 可用（老系统默认可能没有）
 try {
   [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
 } catch {}
 
-# ==================== 配置 ====================
-function Get-DefaultConfig {
-  return @{
-    interval = 3
-    sentimentEvery = 15
-    alertPercent = 2.0
-    watchlist = @(
-      @{ code = '600519'; name = '贵州茅台'; cost = 0.0; qty = 0.0; alertHigh = 0.0; alertLow = 0.0 },
-      @{ code = '300750'; name = '宁德时代'; cost = 0.0; qty = 0.0; alertHigh = 0.0; alertLow = 0.0 },
-      @{ code = '510300'; name = '沪深300ETF'; cost = 0.0; qty = 0.0; alertHigh = 0.0; alertLow = 0.0 }
-    )
-    indexes = @(
-      @{ code = 'sh000001'; name = '上证' },
-      @{ code = 'sz399001'; name = '深证' },
-      @{ code = 'sz399006'; name = '创业板' }
-    )
-  }
+# ==================== 杂项工具 ====================
+function Write-PetLog([string]$msg){
+  try {
+    $dir = Split-Path -Parent $script:logPath
+    if(-not (Test-Path $dir)){ [void](New-Item -ItemType Directory -Path $dir -Force) }
+    try {
+      if((Test-Path $script:logPath) -and ((Get-Item $script:logPath).Length -gt 300000)){
+        $old = [IO.File]::ReadAllLines($script:logPath, [System.Text.Encoding]::UTF8)
+        $keep = $old
+        if($old.Length -gt 400){ $keep = $old[($old.Length - 400)..($old.Length - 1)] }
+        [IO.File]::WriteAllLines($script:logPath, $keep, (New-Object System.Text.UTF8Encoding($false)))
+      }
+    } catch {}
+    $line = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + '  ' + $msg
+    [IO.File]::AppendAllText($script:logPath, $line + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+  } catch {}
 }
 
 function ConvertTo-PlainCode([string]$code){
   $c = ($code + '').Trim().ToLower()
   $c = $c -replace '^(sh|sz|bj)', ''
   return $c
-}
-
-function Read-PetConfig([string]$path){
-  $def = Get-DefaultConfig
-  if(-not (Test-Path $path)){ return $def }
-  try {
-    $raw = [IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
-    $j = ConvertFrom-Json $raw
-    if($j.interval){ $v = [int]$j.interval; if($v -ge 1){ $def.interval = $v } }
-    if($j.sentimentEvery){ $v = [int]$j.sentimentEvery; if($v -ge 5){ $def.sentimentEvery = $v } }
-    if($j.alertPercent){ $v = [double]$j.alertPercent; if($v -gt 0){ $def.alertPercent = $v } }
-    if($j.watchlist){
-      $list = @()
-      foreach($w in @($j.watchlist)){
-        if(-not $w.code){ continue }
-        $list += @{
-          code = ConvertTo-PlainCode ([string]$w.code)
-          name = [string]($w.name)
-          cost = [double]($w.cost)
-          qty = [double]($w.qty)
-          alertHigh = [double]($w.alertHigh)
-          alertLow = [double]($w.alertLow)
-        }
-      }
-      if($list.Count -gt 0){ $def.watchlist = $list }
-    }
-    if($j.indexes){
-      $list = @()
-      foreach($w in @($j.indexes)){
-        if(-not $w.code){ continue }
-        $list += @{ code = (ConvertTo-IndexCode ([string]$w.code)); name = [string]($w.name) }
-      }
-      if($list.Count -gt 0){ $def.indexes = $list }
-    }
-  } catch {}
-  return $def
-}
-
-function Write-DefaultConfig([string]$path){
-  try {
-    $def = Get-DefaultConfig
-    $text = ConvertTo-Json -InputObject $def -Depth 6
-    [IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
-  } catch {}
 }
 
 function ConvertTo-IndexCode([string]$code){
@@ -121,6 +83,297 @@ function ConvertTo-TxCode([string]$code){
   if($c -match '^(5|6|9|68)'){ return 'sh' + $c }
   if($c -match '^(4|8|92)'){ return 'bj' + $c }
   return 'sz' + $c
+}
+
+# ==================== 数据层：设置 / 账户 / 状态 ====================
+function Get-DefaultSettings {
+  return @{
+    version = 1
+    interval = 3
+    sentimentEvery = 15
+    alertPercent = 2.0
+    alerts = @{ price = $true; limit = $true; swing = $true; breadth = $true }
+    hotkeys = @{ togglePet = 'Ctrl+Alt+D'; togglePanel = 'Ctrl+Alt+H'; refresh = 'Ctrl+Alt+F5'; settings = 'Ctrl+Alt+S'; openApp = 'Ctrl+Alt+W' }
+    autoStart = $false
+    indexes = @(
+      @{ code = 'sh000001'; name = '上证' },
+      @{ code = 'sz399001'; name = '深证' },
+      @{ code = 'sz399006'; name = '创业板' }
+    )
+  }
+}
+
+function Get-DefaultAccount {
+  return @{
+    user = ''
+    source = 'local'
+    updatedAt = 0
+    watchlist = @(
+      @{ code = '600519'; name = '贵州茅台'; alertHigh = 0.0; alertLow = 0.0 },
+      @{ code = '300750'; name = '宁德时代'; alertHigh = 0.0; alertLow = 0.0 },
+      @{ code = '510300'; name = '沪深300ETF'; alertHigh = 0.0; alertLow = 0.0 }
+    )
+    holdings = @{}
+    cash = 0.0
+  }
+}
+
+function Read-SettingsFile([string]$path){
+  $def = Get-DefaultSettings
+  if(-not (Test-Path $path)){ return $def }
+  try {
+    $j = ConvertFrom-Json ([IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8))
+    if($j.interval -and [int]$j.interval -ge 1){ $def.interval = [int]$j.interval }
+    if($j.sentimentEvery -and [int]$j.sentimentEvery -ge 5){ $def.sentimentEvery = [int]$j.sentimentEvery }
+    if($null -ne $j.alertPercent){ $v = [double]$j.alertPercent; if($v -ge 0){ $def.alertPercent = $v } }
+    if($j.alerts){
+      foreach($k in @('price','limit','swing','breadth')){
+        if($null -ne $j.alerts.$k){ $def.alerts[$k] = [bool]$j.alerts.$k }
+      }
+    }
+    if($j.hotkeys){
+      foreach($k in @('togglePet','togglePanel','refresh','settings','openApp')){
+        if($null -ne $j.hotkeys.$k -and [string]$j.hotkeys.$k){ $def.hotkeys[$k] = [string]$j.hotkeys.$k }
+      }
+    }
+    if($null -ne $j.autoStart){ $def.autoStart = [bool]$j.autoStart }
+    if($j.indexes){
+      $list = @()
+      foreach($ix in @($j.indexes)){
+        if(-not $ix -or -not $ix.code){ continue }
+        $list += @{ code = (ConvertTo-IndexCode ([string]$ix.code)); name = ([string]$ix.name) }
+        if($list.Count -ge 3){ break }
+      }
+      if($list.Count -gt 0){ $def.indexes = $list }
+    }
+  } catch {}
+  return $def
+}
+
+function Write-SettingsFile([string]$path, $cfg){
+  try {
+    $out = @{
+      version = 1
+      interval = [int]$cfg.interval
+      sentimentEvery = [int]$cfg.sentimentEvery
+      alertPercent = [double]$cfg.alertPercent
+      alerts = @{
+        price = [bool]$cfg.alerts.price
+        limit = [bool]$cfg.alerts.limit
+        swing = [bool]$cfg.alerts.swing
+        breadth = [bool]$cfg.alerts.breadth
+      }
+      hotkeys = @{
+        togglePet = [string]$cfg.hotkeys.togglePet
+        togglePanel = [string]$cfg.hotkeys.togglePanel
+        refresh = [string]$cfg.hotkeys.refresh
+        settings = [string]$cfg.hotkeys.settings
+        openApp = [string]$cfg.hotkeys.openApp
+      }
+      autoStart = [bool]$cfg.autoStart
+      indexes = @($cfg.indexes)
+    }
+    $json = ConvertTo-Json -InputObject $out -Depth 8
+    $tmp = $path + '.tmp'
+    [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    if(Test-Path $path){ [IO.File]::Delete($path) }
+    [IO.File]::Move($tmp, $path)
+    return $true
+  } catch { return $false }
+}
+
+function Normalize-Account($j){
+  $acct = @{ user = ''; source = 'local'; updatedAt = 0; watchlist = @(); holdings = @{}; cash = 0.0 }
+  if(-not $j){ return $acct }
+  if($j.user){ $acct.user = ([string]$j.user).Trim() }
+  if($acct.user.Length -gt 20){ $acct.user = $acct.user.Substring(0, 20) }
+  if($j.source){ $acct.source = [string]$j.source }
+  if($null -ne $j.updatedAt){ $acct.updatedAt = [long]$j.updatedAt } elseif($null -ne $j.at){ $acct.updatedAt = [long]$j.at }
+  if($null -ne $j.cash){ $acct.cash = To-Num $j.cash }
+  $seen = @{}
+  foreach($w in @($j.watchlist)){
+    if(-not $w){ continue }
+    $c = ConvertTo-PlainCode ([string]$w.code)
+    if($c -notmatch '^\d{6}$' -or $seen.ContainsKey($c)){ continue }
+    $seen[$c] = $true
+    $nm = ([string]$w.name).Trim()
+    if($nm.Length -gt 24){ $nm = $nm.Substring(0, 24) }
+    $hi = To-Num $w.alertHigh
+    $lo = To-Num $w.alertLow
+    if($hi -lt 0){ $hi = 0.0 }
+    if($lo -lt 0){ $lo = 0.0 }
+    $acct.watchlist += @{ code = $c; name = $nm; alertHigh = $hi; alertLow = $lo }
+    if($acct.watchlist.Count -ge 60){ break }
+  }
+  if($j.holdings){
+    foreach($p in $j.holdings.PSObject.Properties){
+      $c = ConvertTo-PlainCode ([string]$p.Name)
+      if($c -notmatch '^\d{6}$'){ continue }
+      $qty = To-Num $p.Value.qty
+      $cost = To-Num $p.Value.cost
+      if($qty -gt 0){ $acct.holdings[$c] = @{ qty = $qty; cost = $cost } }
+    }
+  }
+  return $acct
+}
+
+function Write-AccountFile([string]$path, $acct){
+  try {
+    $out = @{
+      version = 1
+      user = [string]$acct.user
+      source = [string]$acct.source
+      updatedAt = [long]$acct.updatedAt
+      watchlist = @($acct.watchlist)
+      holdings = $acct.holdings
+      cash = [double]$acct.cash
+    }
+    if($out.updatedAt -le 0){ $out.updatedAt = [DateTimeOffset]::Now.ToUnixTimeMilliseconds() }
+    if($null -eq $out.holdings){ $out.holdings = @{} }
+    $json = ConvertTo-Json -InputObject $out -Depth 8 -Compress
+    $tmp = $path + '.tmp'
+    [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    if(Test-Path $path){ [IO.File]::Delete($path) }
+    [IO.File]::Move($tmp, $path)
+    return $true
+  } catch { return $false }
+}
+
+function Read-AccountFile([string]$path){
+  try {
+    if(-not (Test-Path $path)){ return Get-DefaultAccount }
+    $raw = [IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
+    if(-not $raw){ return Get-DefaultAccount }
+    return (Normalize-Account (ConvertFrom-Json $raw))
+  } catch { return Get-DefaultAccount }
+}
+
+function ConvertFrom-LegacyConfig([string]$path){
+  $acct = @{ user = ''; source = 'local'; updatedAt = 0; watchlist = @(); holdings = @{}; cash = 0.0 }
+  if(-not (Test-Path $path)){ return $acct }
+  try {
+    $j = ConvertFrom-Json ([IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8))
+    $seen = @{}
+    foreach($w in @($j.watchlist)){
+      if(-not $w -or -not $w.code){ continue }
+      $c = ConvertTo-PlainCode ([string]$w.code)
+      if($c -notmatch '^\d{6}$' -or $seen.ContainsKey($c)){ continue }
+      $seen[$c] = $true
+      $acct.watchlist += @{ code = $c; name = ([string]$w.name); alertHigh = (To-Num $w.alertHigh); alertLow = (To-Num $w.alertLow) }
+      $qty = To-Num $w.qty
+      $cost = To-Num $w.cost
+      if($qty -gt 0){ $acct.holdings[$c] = @{ qty = $qty; cost = $cost } }
+    }
+  } catch {}
+  return $acct
+}
+
+function Build-EffectiveWatch($acct){
+  $list = @()
+  if(-not $acct){ return $list }
+  $seen = @{}
+  $hold = $acct.holdings
+  foreach($w in @($acct.watchlist)){
+    if(-not $w){ continue }
+    $code = ConvertTo-PlainCode ([string]$w.code)
+    if($code -notmatch '^\d{6}$' -or $seen.ContainsKey($code)){ continue }
+    $seen[$code] = $true
+    $nm = ([string]$w.name).Trim()
+    if(-not $nm){ $nm = $code }
+    $qty = 0.0; $cost = 0.0
+    if($hold -and $hold.ContainsKey($code)){
+      $qty = [double]$hold[$code].qty
+      $cost = [double]$hold[$code].cost
+    }
+    if($qty -le 0){ $qty = 0.0; $cost = 0.0 }
+    $hi = 0.0; $lo = 0.0
+    if($null -ne $w.alertHigh){ $hi = [double]$w.alertHigh }
+    if($null -ne $w.alertLow){ $lo = [double]$w.alertLow }
+    $list += @{ code = $code; name = $nm; cost = $cost; qty = $qty; alertHigh = $hi; alertLow = $lo }
+    if($list.Count -ge 60){ break }
+  }
+  if($hold){
+    foreach($code in @($hold.Keys)){
+      if($list.Count -ge 60){ break }
+      if($seen.ContainsKey($code)){ continue }
+      $h = $hold[$code]
+      if(-not $h -or [double]$h.qty -le 0){ continue }
+      $seen[$code] = $true
+      $list += @{ code = $code; name = $code; cost = [double]$h.cost; qty = [double]$h.qty; alertHigh = 0.0; alertLow = 0.0 }
+    }
+  }
+  return $list
+}
+
+function Initialize-DataDir {
+  try {
+    if(-not (Test-Path $script:DataDir)){ [void](New-Item -ItemType Directory -Path $script:DataDir -Force) }
+    $cacheDir = Join-Path $script:DataDir 'cache'
+    if(-not (Test-Path $cacheDir)){ [void](New-Item -ItemType Directory -Path $cacheDir -Force) }
+    $logDir = Join-Path $script:DataDir 'logs'
+    if(-not (Test-Path $logDir)){ [void](New-Item -ItemType Directory -Path $logDir -Force) }
+  } catch {}
+  $isDefault = ($script:DataDir -eq $script:defaultDataDir)
+  $legacyCfgPath = Join-Path $script:RootDir 'pet-config.json'
+  $legacyAcctPath = Join-Path $script:RootDir 'pet-account.json'
+  $legacyStatePath = Join-Path $script:RootDir 'pet-state.json'
+  # 设置
+  if(-not (Test-Path $script:settingsPath)){
+    $s = Get-DefaultSettings
+    if($isDefault -and (Test-Path $legacyCfgPath)){
+      try {
+        $j = ConvertFrom-Json ([IO.File]::ReadAllText($legacyCfgPath, [System.Text.Encoding]::UTF8))
+        if($j.interval -and [int]$j.interval -ge 1){ $s.interval = [int]$j.interval }
+        if($j.sentimentEvery -and [int]$j.sentimentEvery -ge 5){ $s.sentimentEvery = [int]$j.sentimentEvery }
+        if($j.alertPercent -and [double]$j.alertPercent -gt 0){ $s.alertPercent = [double]$j.alertPercent }
+        if($j.indexes){
+          $list = @()
+          foreach($ix in @($j.indexes)){
+            if(-not $ix -or -not $ix.code){ continue }
+            $list += @{ code = (ConvertTo-IndexCode ([string]$ix.code)); name = ([string]$ix.name) }
+            if($list.Count -ge 3){ break }
+          }
+          if($list.Count -gt 0){ $s.indexes = $list }
+        }
+      } catch {}
+    }
+    [void](Write-SettingsFile $script:settingsPath $s)
+  }
+  # 账户
+  if(-not (Test-Path $script:accountPath)){
+    $acct = $null
+    if($isDefault){
+      $legacyFromCfg = $null
+      if(Test-Path $legacyCfgPath){ $legacyFromCfg = ConvertFrom-LegacyConfig $legacyCfgPath }
+      if(Test-Path $legacyAcctPath){
+        try {
+          $la = Normalize-Account (ConvertFrom-Json ([IO.File]::ReadAllText($legacyAcctPath, [System.Text.Encoding]::UTF8)))
+          $la.source = 'platform'
+          if($la.updatedAt -le 0){ $la.updatedAt = [DateTimeOffset]::Now.ToUnixTimeMilliseconds() }
+          if($legacyFromCfg){
+            $map = @{}
+            foreach($w in @($legacyFromCfg.watchlist)){ $map[[string]$w.code] = $w }
+            foreach($w in @($la.watchlist)){
+              if($map.ContainsKey([string]$w.code)){
+                $w.alertHigh = [double]$map[[string]$w.code].alertHigh
+                $w.alertLow = [double]$map[[string]$w.code].alertLow
+              }
+            }
+          }
+          if(@($la.watchlist).Count -gt 0 -or @($la.holdings.Keys).Count -gt 0){ $acct = $la }
+        } catch {}
+      }
+      if(-not $acct -and $legacyFromCfg -and (@($legacyFromCfg.watchlist).Count -gt 0 -or @($legacyFromCfg.holdings.Keys).Count -gt 0)){
+        $acct = $legacyFromCfg
+      }
+    }
+    if(-not $acct){ $acct = Get-DefaultAccount }
+    [void](Write-AccountFile $script:accountPath $acct)
+  }
+  # 窗口状态
+  if($isDefault -and (-not (Test-Path $script:statePath)) -and (Test-Path $legacyStatePath)){
+    try { Copy-Item -Path $legacyStatePath -Destination $script:statePath -Force } catch {}
+  }
 }
 
 # ==================== 网络与解析（供 -FetchLoop 使用） ====================
@@ -326,6 +579,14 @@ function Save-AccountPayload([string]$path, [string]$body){
     if(-not $body){ return $false }
     $j = ConvertFrom-Json $body
     if(-not $j){ return $false }
+    # 读取现有账户，保留本机设置的到价上下限与已有名称
+    $oldByCode = @{}
+    if(Test-Path $path){
+      try {
+        $cur = Normalize-Account (ConvertFrom-Json ([IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)))
+        foreach($w in @($cur.watchlist)){ $oldByCode[[string]$w.code] = $w }
+      } catch {}
+    }
     $wl = @()
     foreach($w in @($j.watchlist)){
       if(-not $w){ continue }
@@ -333,7 +594,13 @@ function Save-AccountPayload([string]$path, [string]$body){
       if($c -notmatch '^\d{6}$'){ continue }
       $nm = ([string]$w.name).Trim()
       if($nm.Length -gt 24){ $nm = $nm.Substring(0, 24) }
-      $wl += @{ code = $c; name = $nm }
+      $hi = 0.0; $lo = 0.0
+      if($oldByCode.ContainsKey($c)){
+        $hi = [double]$oldByCode[$c].alertHigh
+        $lo = [double]$oldByCode[$c].alertLow
+        if(-not $nm){ $nm = [string]$oldByCode[$c].name }
+      }
+      $wl += @{ code = $c; name = $nm; alertHigh = $hi; alertLow = $lo }
       if($wl.Count -ge 60){ break }
     }
     if($wl.Count -le 0){ return $false }
@@ -349,18 +616,14 @@ function Save-AccountPayload([string]$path, [string]$body){
     $user = ([string]$j.user).Trim()
     if($user.Length -gt 20){ $user = $user.Substring(0, 20) }
     $acct = @{
-      at = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
       user = $user
+      source = 'platform'
+      updatedAt = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
       watchlist = $wl
       holdings = $hold
       cash = (To-Num $j.cash)
     }
-    $json = ConvertTo-Json -InputObject $acct -Depth 6 -Compress
-    $tmp = $path + '.tmp'
-    [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
-    if(Test-Path $path){ [IO.File]::Delete($path) }
-    [IO.File]::Move($tmp, $path)
-    return $true
+    return (Write-AccountFile $path $acct)
   } catch { return $false }
 }
 
@@ -411,51 +674,45 @@ function Run-BridgeLoop([string]$AccountFile, [int]$Port){
 }
 
 function Run-FetchLoop {
-  param([string]$DataFile, [string]$ConfigFile, [string]$AccountFile = '', [switch]$Once)
+  param([string]$DataFile, [string]$SettingsFile, [string]$AccountFile, [string]$RefreshFlag = '', [switch]$Once)
   $lastSentAt = [DateTime]::MinValue
   $breadth = $null
   $limits = $null
   while($true){
     $started = Get-Date
-    $cfg = Read-PetConfig $ConfigFile
+    if($RefreshFlag -and (Test-Path $RefreshFlag)){
+      try { Remove-Item $RefreshFlag -Force -ErrorAction SilentlyContinue } catch {}
+      $lastSentAt = [DateTime]::MinValue
+    }
+    $cfg = Read-SettingsFile $SettingsFile
     $interval = 3
     if($cfg.interval -and [int]$cfg.interval -ge 1){ $interval = [int]$cfg.interval }
     $sentEvery = 15
     if($cfg.sentimentEvery -and [int]$cfg.sentimentEvery -ge 5){ $sentEvery = [int]$cfg.sentimentEvery }
 
-    $watch = @($cfg.watchlist)
     $idx = @($cfg.indexes)
-    # 有账户同步文件时，按账户的自选 / 持仓拉取行情（与界面展示保持一致）
-    if($AccountFile -and (Test-Path $AccountFile)){
-      try {
-        $aj = ConvertFrom-Json ([IO.File]::ReadAllText($AccountFile, [System.Text.Encoding]::UTF8))
-        if($aj -and $aj.watchlist){
-          $aw = @()
-          $aseen = @{}
-          foreach($w in @($aj.watchlist)){
-            if(-not $w){ continue }
-            $c = ConvertTo-PlainCode ([string]$w.code)
-            if($c -notmatch '^\d{6}$' -or $aseen.ContainsKey($c)){ continue }
-            $aseen[$c] = $true
-            $nm = [string]$w.name
-            if(-not $nm -or $nm -eq $c){ $nm = $c }
-            $aw += @{ code = $c; name = $nm }
-            if($aw.Count -ge 60){ break }
-          }
-          if($aj.holdings -and $aw.Count -lt 60){
-            foreach($p in $aj.holdings.PSObject.Properties){
-              $c = [string]$p.Name
-              if($c -notmatch '^\d{6}$' -or $aseen.ContainsKey($c)){ continue }
-              if((To-Num $p.Value.qty) -le 0){ continue }
-              $aseen[$c] = $true
-              $aw += @{ code = $c; name = $c }
-              if($aw.Count -ge 60){ break }
-            }
-          }
-          if($aw.Count -gt 0){ $watch = $aw }
-        }
-      } catch {}
+    $acct = Read-AccountFile $AccountFile
+    $watch = @()
+    $seen = @{}
+    foreach($w in @($acct.watchlist)){
+      if(-not $w){ continue }
+      $c = ConvertTo-PlainCode ([string]$w.code)
+      if($c -notmatch '^\d{6}$' -or $seen.ContainsKey($c)){ continue }
+      $seen[$c] = $true
+      $nm = [string]$w.name
+      if(-not $nm){ $nm = $c }
+      $watch += @{ code = $c; name = $nm }
+      if($watch.Count -ge 60){ break }
     }
+    foreach($code in @($acct.holdings.Keys)){
+      if($watch.Count -ge 60){ break }
+      if($seen.ContainsKey($code)){ continue }
+      $h = $acct.holdings[$code]
+      if(-not $h -or [double]$h.qty -le 0){ continue }
+      $seen[$code] = $true
+      $watch += @{ code = $code; name = $code }
+    }
+
     $txList = @()
     foreach($w in $idx){ if($w.code){ $txList += (ConvertTo-IndexCode ([string]$w.code)) } }
     foreach($w in $watch){ if($w.code){ $txList += (ConvertTo-TxCode (ConvertTo-PlainCode ([string]$w.code))) } }
@@ -525,21 +782,27 @@ function Run-FetchLoop {
     if($Once){ break }
     $elapsed = ((Get-Date) - $started).TotalSeconds
     $sleep = [Math]::Max(1, $interval - $elapsed)
-    Start-Sleep -Milliseconds ([int]($sleep * 1000))
+    $wakeAt = (Get-Date).AddSeconds($sleep)
+    while((Get-Date) -lt $wakeAt){
+      if($RefreshFlag -and (Test-Path $RefreshFlag)){ break }
+      Start-Sleep -Milliseconds 150
+    }
   }
 }
 
+Initialize-DataDir
+
 if($FetchLoop){
-  Run-FetchLoop -DataFile $DataFile -ConfigFile $ConfigFile -AccountFile $AccountFile -Once:$FetchOnce
+  Run-FetchLoop -DataFile $script:dataFile -SettingsFile $script:settingsPath -AccountFile $script:accountPath -RefreshFlag $script:refreshFlag -Once:$FetchOnce
   exit 0
 }
 if($FetchOnce){
-  Run-FetchLoop -DataFile $DataFile -ConfigFile $ConfigFile -AccountFile $AccountFile -Once:$true
-  try { [IO.File]::ReadAllText($DataFile, [System.Text.Encoding]::UTF8) | Write-Output } catch {}
+  Run-FetchLoop -DataFile $script:dataFile -SettingsFile $script:settingsPath -AccountFile $script:accountPath -RefreshFlag $script:refreshFlag -Once:$true
+  try { [IO.File]::ReadAllText($script:dataFile, [System.Text.Encoding]::UTF8) | Write-Output } catch {}
   exit 0
 }
 if($BridgeLoop){
-  Run-BridgeLoop -AccountFile $AccountFile -Port $Port
+  Run-BridgeLoop -AccountFile $script:accountPath -Port $Port
   exit 0
 }
 
@@ -550,13 +813,27 @@ Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
+# 全局快捷键 Win32 API
+try {
+  if(-not ('HotkeyNative' -as [type])){
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class HotkeyNative {
+  [DllImport("user32.dll", SetLastError=true)] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+  [DllImport("user32.dll", SetLastError=true)] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+}
+"@
+  }
+} catch {}
+
 # 单实例
 $script:mutex = New-Object System.Threading.Mutex($false, 'Global\DingPaiTaiPetWidget')
 $gotMutex = $false
 try { $gotMutex = $script:mutex.WaitOne(0, $false) } catch { $gotMutex = $false }
 if(-not $gotMutex){ exit 0 }
 
-if(-not (Test-Path $script:configPath)){ Write-DefaultConfig $script:configPath }
+Write-PetLog 'ui start'
 
 $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -569,10 +846,10 @@ $xaml = @'
     <ContextMenu>
       <MenuItem x:Name="MenuItemToggle" Header="收起 / 展开行情"/>
       <MenuItem x:Name="MenuItemRefresh" Header="立即刷新"/>
-      <MenuItem x:Name="MenuItemReload" Header="重新载入配置"/>
+      <MenuItem x:Name="MenuItemSettings" Header="设置…"/>
       <Separator/>
-      <MenuItem x:Name="MenuItemConfig" Header="编辑配置…"/>
       <MenuItem x:Name="MenuItemOpenApp" Header="打开盯盘台"/>
+      <MenuItem x:Name="MenuItemHide" Header="隐藏桌宠（托盘可恢复）"/>
       <Separator/>
       <MenuItem x:Name="MenuItemExit" Header="退出桌宠"/>
     </ContextMenu>
@@ -717,7 +994,12 @@ if(-not $script:petScale -or -not $script:petShift){
 }
 
 # 运行时状态
-$script:cfg = Read-PetConfig $script:configPath
+$script:cfg = Read-SettingsFile $script:settingsPath
+$script:acct = Read-AccountFile $script:accountPath
+$script:effWatch = Build-EffectiveWatch $script:acct
+$script:acctSig = ''
+$script:acctMtime = [DateTime]::MinValue
+$script:acctAnnounced = $false
 $script:watchRefs = @{}
 $script:idxRefs = @()
 $script:anchorBottom = $false
@@ -738,12 +1020,20 @@ $script:collapsed = $false
 $script:placed = $false
 $script:fetcher = $null
 $script:bridge = $null
-$script:acctUser = ''
-$script:usingAcct = $false
-$script:effWatch = @()
-$script:acctSig = ''
-$script:acctMtime = [DateTime]::MinValue
-$script:acctAnnounced = $false
+$script:hidden = $false
+$script:hwnd = [IntPtr]::Zero
+$script:hwndSource = $null
+$script:hwndHook = $null
+$script:hotkeyMap = @{ 1 = 'togglePet'; 2 = 'togglePanel'; 3 = 'refresh'; 4 = 'settings'; 5 = 'openApp' }
+$script:hotkeyRegistered = @{}
+$script:tray = $null
+$script:trayIcon = $null
+$script:trayBmp = $null
+$script:settingsOpen = $false
+$script:setWin = $null
+$script:setEls = @{}
+$script:setRows = @()
+$script:setIdxRows = @()
 
 # ==================== 工具 ====================
 function Set-Text($el, [string]$text){
@@ -856,87 +1146,51 @@ function Set-Cooldown([string]$key){
   $script:cooldowns[$key] = Get-Date
 }
 
-# ==================== 账户同步（来自盯盘台页面推送的 pet-account.json） ====================
-function Apply-AccountData($acct){
-  if(-not $acct){ return }
-  $old = @{}
-  foreach($w in @($script:cfg.watchlist)){
-    if($w -and $w.code){ $old[(ConvertTo-PlainCode ([string]$w.code))] = $w }
-  }
-  $hold = @{}
-  if($acct.holdings){
-    foreach($p in $acct.holdings.PSObject.Properties){
-      $hold[[string]$p.Name] = @{ qty = (To-Num $p.Value.qty); cost = (To-Num $p.Value.cost) }
-    }
-  }
-  $list = @()
-  $seen = @{}
-  foreach($w in @($acct.watchlist)){
-    if(-not $w){ continue }
-    $code = ConvertTo-PlainCode ([string]$w.code)
-    if($code -notmatch '^\d{6}$' -or $seen.ContainsKey($code)){ continue }
-    $seen[$code] = $true
-    $nm = ([string]$w.name).Trim()
-    if(-not $nm){ $nm = $code }
-    $qty = 0.0; $cost = 0.0
-    if($hold.ContainsKey($code)){
-      $qty = [double]$hold[$code].qty
-      $cost = [double]$hold[$code].cost
-    }
-    if($qty -le 0){ $qty = 0.0; $cost = 0.0 }
-    $hi = 0.0; $lo = 0.0
-    if($old.ContainsKey($code)){
-      $hi = [double]$old[$code].alertHigh
-      $lo = [double]$old[$code].alertLow
-    }
-    $list += @{ code = $code; name = $nm; cost = $cost; qty = $qty; alertHigh = $hi; alertLow = $lo }
-    if($list.Count -ge 60){ break }
-  }
-  if($list.Count -lt 60){
-    foreach($code in @($hold.Keys)){
-      if($seen.ContainsKey($code)){ continue }
-      $qty = [double]$hold[$code].qty
-      if($qty -le 0){ continue }
-      $seen[$code] = $true
-      $hi = 0.0; $lo = 0.0
-      $nm = $code
-      if($old.ContainsKey($code)){
-        $hi = [double]$old[$code].alertHigh
-        $lo = [double]$old[$code].alertLow
-        if($old[$code].name){ $nm = [string]$old[$code].name }
+# ==================== 账户视图（本机 account.json；平台同步时由桥接子进程更新） ====================
+function Update-WatchHeader {
+  try {
+    $user = ([string]$script:acct.user).Trim()
+    $title = '自选 / 持仓'
+    if($user){ $title = '自选 / 持仓 · ' + $user }
+    Set-Text $script:els['WatchTitle'] $title
+    if($script:els['WatchTitle']){
+      $tip = '本机自选 / 持仓'
+      if([string]$script:acct.source -eq 'platform'){
+        $tip = '已同步盯盘台账户'
+        if($user){ $tip += '：' + $user }
       }
-      $list += @{ code = $code; name = $nm; cost = [double]$hold[$code].cost; qty = $qty; alertHigh = $hi; alertLow = $lo }
-      if($list.Count -ge 60){ break }
+      try {
+        $ms = [long]$script:acct.updatedAt
+        if($ms -gt 0){ $tip += ' · ' + [DateTimeOffset]::FromUnixTimeMilliseconds($ms).LocalDateTime.ToString('HH:mm') }
+      } catch {}
+      $script:els['WatchTitle'].ToolTip = $tip + ' · 右键「设置」可修改'
     }
-  }
-  if($list.Count -le 0){ return }
+  } catch {}
+}
+
+function Apply-AccountData($acct, [switch]$Silent){
+  if(-not $acct){ return }
+  $list = Build-EffectiveWatch $acct
   $user = ([string]$acct.user).Trim()
+  $src = ([string]$acct.source).Trim()
   $sigParts = @()
   foreach($it in $list){
     $sigParts += ("{0}|{1}|{2}|{3}|{4}|{5}" -f $it.code, $it.name, $it.cost, $it.qty, $it.alertHigh, $it.alertLow)
   }
-  $sig = ($sigParts -join ';') + '#' + $user
+  $sig = ($sigParts -join ';') + '#' + $user + '#' + $src
+  $prevUser = ''
+  $prevSrc = ''
+  if($script:acct){ $prevUser = ([string]$script:acct.user).Trim(); $prevSrc = ([string]$script:acct.source).Trim() }
+  $script:acct = $acct
+  Update-WatchHeader
   if($sig -eq $script:acctSig){ return }
-  $first = -not $script:acctAnnounced
-  $userChanged = ($user -ne $script:acctUser)
   $script:acctSig = $sig
   $script:effWatch = $list
-  $script:usingAcct = $true
-  $script:acctUser = $user
-  $title = '自选 / 持仓'
-  if($user){ $title = '自选 / 持仓 · ' + $user }
-  Set-Text $script:els['WatchTitle'] $title
-  try {
-    if($script:els['WatchTitle']){
-      $tip = '同步自盯盘台账户'
-      if($user){ $tip = '同步自盯盘台账户：' + $user }
-      try { $atMs = [long]$acct.at; if($atMs -gt 0){ $tip += ' · ' + [DateTimeOffset]::FromUnixTimeMilliseconds($atMs).LocalDateTime.ToString('HH:mm:ss') } } catch {}
-      $script:els['WatchTitle'].ToolTip = $tip
-    }
-  } catch {}
   Build-WatchRows
   if($script:lastData){ Apply-Data $script:lastData }
-  if($userChanged -or $first){
+  if($Silent){ return }
+  $switched = ($user -ne $prevUser) -or ($src -ne $prevSrc)
+  if($src -eq 'platform' -and ((!$script:acctAnnounced) -or $switched)){
     $script:acctAnnounced = $true
     $msg = '已同步盯盘台账户的自选 / 持仓'
     if($user){ $msg = '已同步账户「' + $user + '」的自选 / 持仓' }
@@ -952,24 +1206,30 @@ function Load-AccountFile {
     $raw = ''
     try { $raw = [IO.File]::ReadAllText($script:accountPath, [System.Text.Encoding]::UTF8) } catch { $raw = '' }
     if(-not $raw){ return }
-    $acct = ConvertFrom-Json $raw
+    $acct = Normalize-Account (ConvertFrom-Json $raw)
     $script:acctMtime = $fi.LastWriteTimeUtc
     Apply-AccountData $acct
   } catch {}
 }
 
 # ==================== 渲染 ====================
-function Get-WatchList {
-  if($script:usingAcct -and @($script:effWatch).Count -gt 0){ return @($script:effWatch) }
-  return @($script:cfg.watchlist)
-}
-
 function Build-WatchRows {
   $panel = $script:els['WatchRows']
   if(-not $panel){ return }
   $panel.Children.Clear()
   $script:watchRefs = @{}
-  foreach($w in @(Get-WatchList)){
+  $items = @($script:effWatch)
+  if($items.Count -le 0){
+    $tv = New-Object System.Windows.Controls.TextBlock
+    $tv.Text = '还没有自选，右键「设置」添加'
+    $tv.FontSize = 11
+    $tv.Foreground = $script:mutedBrush
+    $tv.Margin = New-Object System.Windows.Thickness(4,10,4,10)
+    $tv.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
+    [void]$panel.Children.Add($tv)
+    return
+  }
+  foreach($w in $items){
     $code = [string]$w.code
     if(-not $code){ continue }
     $rowBorder = New-Object System.Windows.Controls.Border
@@ -1210,8 +1470,8 @@ function Apply-Data($data){
 function Check-Alerts($data){
   if(Test-IsSleeping){ return }
   $now = Get-Date
+  $al = $script:cfg.alerts
   $th = [double]$script:cfg.alertPercent
-  if($th -le 0){ $th = 2.0 }
   foreach($q in @($data.quotes)){
     if(-not $q){ continue }
     $code = [string]$q.code
@@ -1223,7 +1483,7 @@ function Check-Alerts($data){
     if($script:watchRefs.ContainsKey($code)){ $cfgItem = $script:watchRefs[$code].Item }
     if($cfgItem -and $cfgItem.name){ $name = [string]$cfgItem.name }
     # 到价提醒
-    if($cfgItem){
+    if($cfgItem -and $al.price){
       $hi = [double]$cfgItem.alertHigh
       $lo = [double]$cfgItem.alertLow
       if($hi -gt 0 -and $price -ge $hi -and -not (Test-Cooldown ($code + ':hi') 1800)){
@@ -1238,7 +1498,7 @@ function Check-Alerts($data){
     # 涨跌停（ETF 不算）
     $isEtf = $false
     if($code -match '^(5\d{5}|1[5-8]\d{4})$'){ $isEtf = $true }
-    if(-not $isEtf){
+    if($al.limit -and -not $isEtf){
       $lim = 10.0
       if($code -match '^(30|68)'){ $lim = 20.0 }
       elseif($code -match '^(4|8|92)'){ $lim = 30.0 }
@@ -1251,28 +1511,30 @@ function Check-Alerts($data){
       }
     }
     # 3 分钟急拉 / 急跌
-    if(-not $script:priceHist.ContainsKey($code)){ $script:priceHist[$code] = New-Object System.Collections.ArrayList }
-    $hist = $script:priceHist[$code]
-    [void]$hist.Add(@{ t = $now; pct = $pct })
-    while($hist.Count -gt 0 -and ($now - $hist[0].t).TotalSeconds -gt 190){ $hist.RemoveAt(0) }
-    if($hist.Count -gt 1){
-      $old = $hist[0]
-      $span = ($now - $old.t).TotalSeconds
-      if($span -ge 60){
-        $diff = $pct - [double]$old.pct
-        if($diff -ge $th -and -not (Test-Cooldown ($code + ':squ') 900)){
-          Push-Alert ("{0} 3分钟内急拉 +{1}%（{2}）" -f $name, $diff.ToString('0.0'), (Format-Pct $pct))
-          Set-Cooldown ($code + ':squ')
-        } elseif($diff -le -$th -and -not (Test-Cooldown ($code + ':dmp') 900)){
-          Push-Alert ("{0} 3分钟内急跌 {1}%（{2}）" -f $name, $diff.ToString('0.0'), (Format-Pct $pct))
-          Set-Cooldown ($code + ':dmp')
+    if($al.swing -and $th -gt 0){
+      if(-not $script:priceHist.ContainsKey($code)){ $script:priceHist[$code] = New-Object System.Collections.ArrayList }
+      $hist = $script:priceHist[$code]
+      [void]$hist.Add(@{ t = $now; pct = $pct })
+      while($hist.Count -gt 0 -and ($now - $hist[0].t).TotalSeconds -gt 190){ $hist.RemoveAt(0) }
+      if($hist.Count -gt 1){
+        $old = $hist[0]
+        $span = ($now - $old.t).TotalSeconds
+        if($span -ge 60){
+          $diff = $pct - [double]$old.pct
+          if($diff -ge $th -and -not (Test-Cooldown ($code + ':squ') 900)){
+            Push-Alert ("{0} 3分钟内急拉 +{1}%（{2}）" -f $name, $diff.ToString('0.0'), (Format-Pct $pct))
+            Set-Cooldown ($code + ':squ')
+          } elseif($diff -le -$th -and -not (Test-Cooldown ($code + ':dmp') 900)){
+            Push-Alert ("{0} 3分钟内急跌 {1}%（{2}）" -f $name, $diff.ToString('0.0'), (Format-Pct $pct))
+            Set-Cooldown ($code + ':dmp')
+          }
         }
       }
     }
   }
   # 大盘情绪
   $b = $data.breadth
-  if($b){
+  if($b -and $al.breadth){
     $tot = [double]$b.up + [double]$b.flat + [double]$b.down
     if($tot -gt 0 -and -not (Test-Cooldown 'sent' 1800)){
       $ratio = [double]$b.up / $tot
@@ -1415,11 +1677,13 @@ function Save-State {
 
 function Save-Shot([string]$path){
   try {
-    $w = [int][Math]::Ceiling($script:win.ActualWidth)
-    $h = [int][Math]::Ceiling($script:win.ActualHeight)
+    $target = $script:win
+    if($script:settingsOpen -and $script:setWin){ $target = $script:setWin }
+    $w = [int][Math]::Ceiling($target.ActualWidth)
+    $h = [int][Math]::Ceiling($target.ActualHeight)
     if($w -lt 1 -or $h -lt 1){ return }
     $rtb = New-Object System.Windows.Media.Imaging.RenderTargetBitmap -ArgumentList $w, $h, 96.0, 96.0, ([System.Windows.Media.PixelFormats]::Pbgra32)
-    $rtb.Render($script:win)
+    $rtb.Render($target)
     $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
     $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($rtb))
     $fs = [IO.File]::Open($path, [IO.FileMode]::Create)
@@ -1430,10 +1694,892 @@ function Save-Shot([string]$path){
   }
 }
 
+# ==================== 全局快捷键 / 托盘 / 窗口显示 ====================
+function ConvertTo-HotkeySpec([string]$text){
+  $t = ($text + '').Trim()
+  if(-not $t){ return @{ ok = $false; error = '快捷键为空' } }
+  $parts = $t -split '\+'
+  $mods = 0
+  $keyName = ''
+  foreach($p in $parts){
+    $x = $p.Trim()
+    if(-not $x){ continue }
+    $xl = $x.ToLower()
+    if($xl -eq 'ctrl' -or $xl -eq 'control'){ $mods = $mods -bor 0x2 }
+    elseif($xl -eq 'alt'){ $mods = $mods -bor 0x1 }
+    elseif($xl -eq 'shift'){ $mods = $mods -bor 0x4 }
+    elseif($xl -eq 'win' -or $xl -eq 'windows'){ $mods = $mods -bor 0x8 }
+    else { $keyName = $x }
+  }
+  if(-not $keyName){ return @{ ok = $false; error = '缺少主按键' } }
+  if($mods -eq 0){ return @{ ok = $false; error = '需要至少一个修饰键（Ctrl / Alt / Shift）' } }
+  $ku = $keyName.ToUpper()
+  $vk = 0
+  if($ku.Length -eq 1 -and $ku -match '^[A-Z0-9]$'){
+    $vk = [int][char]$ku
+  } elseif($ku -match '^F([1-9]|1[0-2])$'){
+    $vk = 0x70 + [int]$Matches[1] - 1
+  } else {
+    try {
+      $k = [System.Windows.Forms.Keys]::Parse([System.Windows.Forms.Keys], $keyName, $true)
+      $vk = [int]$k
+    } catch { $vk = 0 }
+  }
+  if($vk -le 0){ return @{ ok = $false; error = ('无法识别的按键：' + $keyName) } }
+  $names = @()
+  if($mods -band 0x2){ $names += 'Ctrl' }
+  if($mods -band 0x1){ $names += 'Alt' }
+  if($mods -band 0x4){ $names += 'Shift' }
+  if($mods -band 0x8){ $names += 'Win' }
+  $label = ($names -join '+') + '+' + $ku
+  return @{ ok = $true; mods = [uint32]$mods; vk = [uint32]$vk; label = $label }
+}
+
+function Register-AllHotkeys {
+  try {
+    foreach($id in @($script:hotkeyRegistered.Keys)){
+      try { [HotkeyNative]::UnregisterHotKey($script:hwnd, [int]$id) } catch {}
+    }
+    $script:hotkeyRegistered = @{}
+    if($script:hwnd -eq [IntPtr]::Zero){ return }
+    foreach($id in @(1, 2, 3, 4, 5)){
+      $action = $script:hotkeyMap[$id]
+      $txt = [string]$script:cfg.hotkeys[$action]
+      $spec = ConvertTo-HotkeySpec $txt
+      if(-not $spec.ok){ Write-PetLog ('hotkey invalid: {0} = {1} ({2})' -f $action, $txt, $spec.error); continue }
+      try {
+        $ok = [HotkeyNative]::RegisterHotKey($script:hwnd, [int]$id, [uint32]($spec.mods -bor 0x4000), [uint32]$spec.vk)
+        if($ok){
+          $script:hotkeyRegistered[$id] = $spec.label
+          Write-PetLog ('hotkey ok: {0} = {1}' -f $action, $spec.label)
+        } else {
+          Write-PetLog ('hotkey failed: {0} = {1} (winerr {2})' -f $action, $spec.label, [System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
+        }
+      } catch { Write-PetLog ('hotkey error: {0} {1}' -f $action, $_.Exception.Message) }
+    }
+  } catch {}
+}
+
+function Unregister-AllHotkeys {
+  try {
+    if($script:hwnd -ne [IntPtr]::Zero){
+      foreach($id in @($script:hotkeyRegistered.Keys)){
+        try { [HotkeyNative]::UnregisterHotKey($script:hwnd, [int]$id) } catch {}
+      }
+    }
+    $script:hotkeyRegistered = @{}
+    if($script:hwndSource -and $script:hwndHook){
+      try { [void]$script:hwndSource.RemoveHook($script:hwndHook) } catch {}
+    }
+  } catch {}
+}
+
+function Invoke-HotkeyAction([int]$id){
+  $action = $script:hotkeyMap[$id]
+  switch($action){
+    'togglePet' { Toggle-PetVisibility }
+    'togglePanel' { Set-Collapsed (-not $script:collapsed); Save-State; Write-PetLog 'hotkey: togglePanel' }
+    'refresh' { Invoke-Refresh; Write-PetLog 'hotkey: refresh' }
+    'settings' { Write-PetLog 'hotkey: settings'; Open-Settings }
+    'openApp' { Write-PetLog 'hotkey: openApp'; Open-PlatformPage }
+  }
+}
+
+function Initialize-Hotkeys {
+  try {
+    $helper = New-Object System.Windows.Interop.WindowInteropHelper($script:win)
+    $script:hwnd = $helper.Handle
+    $src = [System.Windows.Interop.HwndSource]::FromHwnd($script:hwnd)
+    $script:hwndSource = $src
+    $handler = [System.Windows.Interop.HwndSourceHook]{
+      param([IntPtr]$h, [int]$msg, [IntPtr]$wParam, [IntPtr]$lParam, [ref]$handled)
+      if($msg -eq 0x0312){
+        try { Invoke-HotkeyAction $wParam.ToInt32() } catch {}
+        $handled.Value = $true
+      }
+    }
+    $src.AddHook($handler)
+    $script:hwndHook = $handler
+  } catch { Write-PetLog ('hotkey init error: ' + $_.Exception.Message) }
+  Register-AllHotkeys
+  Update-MenuLabels
+}
+
+function Update-MenuLabels {
+  try {
+    $h = $script:cfg.hotkeys
+    $m = $script:win.FindName('MenuItemToggle')
+    if($m){ $m.Header = ('收起 / 展开行情  ' + [string]$h.togglePanel) }
+    $m = $script:win.FindName('MenuItemRefresh')
+    if($m){ $m.Header = ('立即刷新  ' + [string]$h.refresh) }
+    $m = $script:win.FindName('MenuItemSettings')
+    if($m){ $m.Header = ('设置…  ' + [string]$h.settings) }
+    $m = $script:win.FindName('MenuItemOpenApp')
+    if($m){ $m.Header = ('打开盯盘台  ' + [string]$h.openApp) }
+    $m = $script:win.FindName('MenuItemHide')
+    if($m){ $m.Header = ('隐藏桌宠  ' + [string]$h.togglePet) }
+  } catch {}
+}
+
+function Show-PetWindow {
+  try {
+    $script:hidden = $false
+    $script:win.Show()
+    $script:win.Topmost = $true
+    $script:win.Activate()
+  } catch {}
+  Write-PetLog 'pet shown'
+}
+function Hide-PetWindow {
+  try { $script:hidden = $true; $script:win.Hide() } catch {}
+  Write-PetLog 'pet hidden'
+}
+function Toggle-PetVisibility {
+  if($script:hidden){ Show-PetWindow } else { Hide-PetWindow }
+}
+
+function Open-PlatformPage {
+  try {
+    $p = Join-Path (Split-Path -Parent $script:RootDir) 'index.html'
+    if(Test-Path $p){ Start-Process $p }
+    else { Show-Bubble '没有找到 index.html' 3 -Calm }
+  } catch {}
+}
+
+function Invoke-Refresh {
+  try {
+    $dir = Split-Path -Parent $script:refreshFlag
+    if(-not (Test-Path $dir)){ [void](New-Item -ItemType Directory -Path $dir -Force) }
+    [IO.File]::WriteAllText($script:refreshFlag, (Get-Date).ToString('o'))
+  } catch {}
+  $script:dataMtime = [DateTime]::MinValue
+  Tick-All
+  Write-PetLog 'refresh requested'
+}
+
+function Initialize-Tray {
+  try {
+    $bmp = New-Object System.Drawing.Bitmap 32, 32
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.Clear([System.Drawing.Color]::Transparent)
+    $b1 = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 248, 188, 99))
+    $b2 = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 255, 154, 162))
+    $b3 = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 58, 42, 31))
+    $g.FillEllipse($b1, 1, 3, 30, 28)
+    $g.FillEllipse($b2, 6, 20, 6, 4)
+    $g.FillEllipse($b2, 20, 20, 6, 4)
+    $g.FillEllipse($b3, 10, 11, 4, 6)
+    $g.FillEllipse($b3, 18, 11, 4, 6)
+    $b1.Dispose(); $b2.Dispose(); $b3.Dispose(); $g.Dispose()
+    $hicon = $bmp.GetHicon()
+    $script:trayIcon = [System.Drawing.Icon]::FromHandle($hicon)
+    $script:trayBmp = $bmp
+    $script:tray = New-Object System.Windows.Forms.NotifyIcon
+    $script:tray.Icon = $script:trayIcon
+    $script:tray.Text = '盯盘桌宠'
+    $menu = New-Object System.Windows.Forms.ContextMenuStrip
+    $mi1 = New-Object System.Windows.Forms.ToolStripMenuItem('显示 / 隐藏桌宠')
+    $mi1.Add_Click({ Toggle-PetVisibility })
+    [void]$menu.Items.Add($mi1)
+    $mi2 = New-Object System.Windows.Forms.ToolStripMenuItem('设置…')
+    $mi2.Add_Click({ Open-Settings })
+    [void]$menu.Items.Add($mi2)
+    $mi3 = New-Object System.Windows.Forms.ToolStripMenuItem('立即刷新')
+    $mi3.Add_Click({ Invoke-Refresh })
+    [void]$menu.Items.Add($mi3)
+    $mi4 = New-Object System.Windows.Forms.ToolStripMenuItem('打开盯盘台')
+    $mi4.Add_Click({ Open-PlatformPage })
+    [void]$menu.Items.Add($mi4)
+    [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+    $mi5 = New-Object System.Windows.Forms.ToolStripMenuItem('退出桌宠')
+    $mi5.Add_Click({ try { $script:win.Close() } catch {} })
+    [void]$menu.Items.Add($mi5)
+    $script:tray.ContextMenuStrip = $menu
+    $script:tray.Add_DoubleClick({ Show-PetWindow })
+    $script:tray.Visible = $true
+  } catch { Write-PetLog ('tray init error: ' + $_.Exception.Message) }
+}
+
+function Stop-Tray {
+  try { if($script:tray){ $script:tray.Visible = $false; $script:tray.Dispose(); $script:tray = $null } } catch {}
+  try { if($script:trayIcon){ $script:trayIcon.Dispose(); $script:trayIcon = $null } } catch {}
+  $script:trayBmp = $null
+}
+
+# 开机自动启动（HKCU Run）
+$script:autoStartKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$script:autoStartName = 'DingPaiTaiPet'
+function Test-AutoStart {
+  try {
+    $item = Get-ItemProperty -Path $script:autoStartKey -ErrorAction Stop
+    $prop = $item.PSObject.Properties[$script:autoStartName]
+    if($prop){ return [bool]$prop.Value }
+    return $false
+  } catch { return $false }
+}
+function Set-AutoStart([bool]$on){
+  try {
+    if($on){
+      $scriptFile = Join-Path $script:RootDir 'pet.ps1'
+      $cmd = 'powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $scriptFile + '"'
+      Set-ItemProperty -Path $script:autoStartKey -Name $script:autoStartName -Value $cmd -ErrorAction Stop
+    } else {
+      Remove-ItemProperty -Path $script:autoStartKey -Name $script:autoStartName -ErrorAction SilentlyContinue
+    }
+    return $true
+  } catch { return $false }
+}
+
+# ==================== 设置窗口 ====================
+$script:settingsXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="盯盘桌宠 · 设置" Width="660" Height="700" MinWidth="600" MinHeight="580"
+        WindowStartupLocation="CenterScreen" Background="#F2F5FA"
+        FontFamily="Microsoft YaHei UI" TextOptions.TextFormattingMode="Display"
+        Topmost="True" ShowInTaskbar="True">
+  <Window.Resources>
+    <Style TargetType="TextBox">
+      <Setter Property="Height" Value="28"/>
+      <Setter Property="Padding" Value="6,3"/>
+      <Setter Property="BorderBrush" Value="#D8E0EC"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="Foreground" Value="#1F2937"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="Button">
+      <Setter Property="Height" Value="28"/>
+      <Setter Property="Padding" Value="12,0"/>
+      <Setter Property="Margin" Value="6,0,0,0"/>
+      <Setter Property="Background" Value="#FFFFFF"/>
+      <Setter Property="BorderBrush" Value="#D8E0EC"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Foreground" Value="#334155"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="TabControl">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TabControl">
+            <Grid>
+              <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+              </Grid.RowDefinitions>
+              <TabPanel Grid.Row="0" IsItemsHost="True" HorizontalAlignment="Left" Margin="0,0,0,6"/>
+              <ContentPresenter Grid.Row="1" ContentSource="SelectedContent"/>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="TabItem">
+      <Setter Property="Foreground" Value="#64748B"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TabItem">
+            <Border x:Name="Bd" Background="Transparent" BorderBrush="Transparent" BorderThickness="0,0,0,2" Padding="12,7" Margin="0,0,6,0">
+              <ContentPresenter ContentSource="Header" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="Bd" Property="BorderBrush" Value="#2563EB"/>
+                <Setter Property="Foreground" Value="#1D4ED8"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+              </Trigger>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Foreground" Value="#1E293B"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <Border Grid.Row="0" Background="#0F1B2D" Padding="20,14">
+      <StackPanel>
+        <TextBlock Text="盯盘桌宠 · 设置" Foreground="#FFFFFF" FontSize="17" FontWeight="Bold"/>
+        <TextBlock x:Name="SetSyncLine" Foreground="#9FB0C8" FontSize="11" Margin="0,4,0,0" Text="账户与本机数据"/>
+      </StackPanel>
+    </Border>
+    <TabControl x:Name="SetTabs" Grid.Row="1" Margin="16,10,16,8" Background="Transparent" BorderThickness="0" FontSize="12">
+      <TabItem Header="自选与持仓">
+        <Grid Margin="4,10,4,4">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+          </Grid.RowDefinitions>
+          <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,8">
+            <TextBlock Text="账户名" VerticalAlignment="Center" Foreground="#475569" FontSize="12" Margin="0,0,8,0"/>
+            <TextBox x:Name="SetAccountUser" Width="160"/>
+            <TextBlock Text="（显示在桌宠标题，可自拟）" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11" Margin="8,0,0,0"/>
+          </StackPanel>
+          <Grid Grid.Row="1" Margin="9,0,23,4">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="70"/>
+              <ColumnDefinition Width="78"/>
+              <ColumnDefinition Width="78"/>
+              <ColumnDefinition Width="78"/>
+              <ColumnDefinition Width="46"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="名称 / 代码" Foreground="#94A3B8" FontSize="11" Margin="6,0,0,0"/>
+            <TextBlock Grid.Column="1" Text="持仓数量" Foreground="#94A3B8" FontSize="11" Margin="2,0,0,0"/>
+            <TextBlock Grid.Column="2" Text="成本价" Foreground="#94A3B8" FontSize="11" Margin="2,0,0,0"/>
+            <TextBlock Grid.Column="3" Text="到价上限" Foreground="#94A3B8" FontSize="11" Margin="2,0,0,0"/>
+            <TextBlock Grid.Column="4" Text="到价下限" Foreground="#94A3B8" FontSize="11" Margin="2,0,0,0"/>
+          </Grid>
+          <Border Grid.Row="2" Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8">
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+              <StackPanel x:Name="SetWatchRows" Margin="4,4"/>
+            </ScrollViewer>
+          </Border>
+          <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,10,0,0">
+            <TextBlock Text="添加代码" VerticalAlignment="Center" Foreground="#475569" FontSize="12" Margin="0,0,8,0"/>
+            <TextBox x:Name="SetAddCode" Width="110" MaxLength="6"/>
+            <Button x:Name="SetAddBtn" Content="添加"/>
+            <TextBlock x:Name="SetAddHint" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11" Margin="8,0,0,0"/>
+          </StackPanel>
+          <TextBlock Grid.Row="4" Margin="0,10,0,0" TextWrapping="Wrap" Foreground="#94A3B8" FontSize="11"
+                     Text="数量与成本填了才会显示浮动盈亏；到价上限 / 下限填 0 表示不启用。保存后本机立即生效，无需打开平台；之后打开并登录盯盘台时，会用平台账户的自选 / 持仓覆盖这里的列表（到价上限 / 下限按代码保留）。"/>
+        </Grid>
+      </TabItem>
+      <TabItem Header="提醒">
+        <StackPanel Margin="4,12,4,4">
+          <Border Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14,10">
+            <StackPanel>
+              <CheckBox x:Name="SetAlertPrice" Content="到价提醒（上表里的到价上限 / 下限）" Margin="0,4"/>
+              <CheckBox x:Name="SetAlertLimit" Content="涨跌停提醒（封板 / 跌停）" Margin="0,4"/>
+              <CheckBox x:Name="SetAlertSwing" Content="3 分钟急拉 / 急跌提醒" Margin="0,4"/>
+              <CheckBox x:Name="SetAlertBreadth" Content="两市普涨 / 普跌提醒" Margin="0,4"/>
+            </StackPanel>
+          </Border>
+          <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+            <TextBlock Text="急拉急跌阈值（百分点）" VerticalAlignment="Center" Foreground="#475569" FontSize="12" Margin="0,0,8,0"/>
+            <TextBox x:Name="SetAlertPct" Width="70"/>
+            <TextBlock Text="默认 2.0；填 0 关闭急拉急跌提醒" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11" Margin="8,0,0,0"/>
+          </StackPanel>
+          <TextBlock Margin="0,12,0,0" TextWrapping="Wrap" Foreground="#94A3B8" FontSize="11"
+                     Text="气泡会自动排队播放；同一提醒有冷却时间（到价 30 分钟、涨跌停 60 分钟、急拉急跌 15 分钟、普涨普跌 30 分钟）。非交易时段不触发提醒，桌宠自动休眠。"/>
+        </StackPanel>
+      </TabItem>
+      <TabItem Header="刷新与指数">
+        <StackPanel Margin="4,12,4,4">
+          <WrapPanel>
+            <StackPanel Orientation="Horizontal" Margin="0,0,22,10">
+              <TextBlock Text="行情刷新间隔（秒）" VerticalAlignment="Center" Foreground="#475569" FontSize="12" Margin="0,0,8,0"/>
+              <TextBox x:Name="SetInterval" Width="60"/>
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" Margin="0,0,22,10">
+              <TextBlock Text="涨跌家数刷新间隔（秒）" VerticalAlignment="Center" Foreground="#475569" FontSize="12" Margin="0,0,8,0"/>
+              <TextBox x:Name="SetSentEvery" Width="60"/>
+            </StackPanel>
+          </WrapPanel>
+          <Border Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14,10" Margin="0,4,0,0">
+            <StackPanel>
+              <TextBlock Text="情绪卡片顶部指数（最多 3 个）" Foreground="#475569" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,6"/>
+              <StackPanel x:Name="SetIdxRows"/>
+            </StackPanel>
+          </Border>
+          <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" Foreground="#94A3B8" FontSize="11"
+                     Text="指数代码格式如 sh000001（上证）、sz399001（深证）、sz399006（创业板）、sh000300（沪深300）；留空的行会被忽略。"/>
+        </StackPanel>
+      </TabItem>
+      <TabItem Header="快捷键与其他">
+        <StackPanel Margin="4,12,4,4">
+          <Border Background="White" BorderBrush="#E2E8F0" BorderThickness="1" CornerRadius="8" Padding="14,10">
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="120"/>
+                <ColumnDefinition Width="150"/>
+                <ColumnDefinition Width="*"/>
+              </Grid.ColumnDefinitions>
+              <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+              </Grid.RowDefinitions>
+              <TextBlock Grid.Row="0" Grid.Column="0" Text="显示 / 隐藏桌宠" VerticalAlignment="Center" Foreground="#475569" Margin="0,4"/>
+              <TextBox Grid.Row="0" Grid.Column="1" x:Name="SetHkTogglePet" Margin="0,4,10,4"/>
+              <TextBlock Grid.Row="0" Grid.Column="2" Text="隐藏后可从托盘图标恢复" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11"/>
+              <TextBlock Grid.Row="1" Grid.Column="0" Text="收起 / 展开行情" VerticalAlignment="Center" Foreground="#475569" Margin="0,4"/>
+              <TextBox Grid.Row="1" Grid.Column="1" x:Name="SetHkTogglePanel" Margin="0,4,10,4"/>
+              <TextBlock Grid.Row="1" Grid.Column="2" Text="只留小猫，不显示行情卡片" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11"/>
+              <TextBlock Grid.Row="2" Grid.Column="0" Text="立即刷新行情" VerticalAlignment="Center" Foreground="#475569" Margin="0,4"/>
+              <TextBox Grid.Row="2" Grid.Column="1" x:Name="SetHkRefresh" Margin="0,4,10,4"/>
+              <TextBlock Grid.Row="2" Grid.Column="2" Text="让数据子进程马上拉一次" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11"/>
+              <TextBlock Grid.Row="3" Grid.Column="0" Text="打开设置" VerticalAlignment="Center" Foreground="#475569" Margin="0,4"/>
+              <TextBox Grid.Row="3" Grid.Column="1" x:Name="SetHkSettings" Margin="0,4,10,4"/>
+              <TextBlock Grid.Row="3" Grid.Column="2" Text="随时打开本窗口" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11"/>
+              <TextBlock Grid.Row="4" Grid.Column="0" Text="打开盯盘台" VerticalAlignment="Center" Foreground="#475569" Margin="0,4"/>
+              <TextBox Grid.Row="4" Grid.Column="1" x:Name="SetHkOpenApp" Margin="0,4,10,4"/>
+              <TextBlock Grid.Row="4" Grid.Column="2" Text="用默认浏览器打开 index.html" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11"/>
+            </Grid>
+          </Border>
+          <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+            <CheckBox x:Name="SetAutoStart" Content="开机自动启动桌宠"/>
+            <TextBlock x:Name="SetHotkeyHint" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11" Margin="12,0,0,0"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+            <Button x:Name="SetOpenDir" Content="打开数据目录" Margin="0"/>
+            <Button x:Name="SetResetDefault" Content="恢复默认配置"/>
+          </StackPanel>
+          <TextBlock x:Name="SetDataPath" Margin="0,10,0,0" Foreground="#94A3B8" FontSize="11" TextTrimming="CharacterEllipsis"/>
+          <TextBlock Margin="0,10,0,0" TextWrapping="Wrap" Foreground="#94A3B8" FontSize="11"
+                     Text="快捷键格式：Ctrl / Alt / Shift / Win + 按键，例如 Ctrl+Alt+H；需要至少一个修饰键，全局生效。保存后立即重新注册；某项注册失败通常是被其他软件占用，换一个组合即可。"/>
+        </StackPanel>
+      </TabItem>
+    </TabControl>
+    <Border Grid.Row="2" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="0,1,0,0" Padding="16,10">
+      <Grid>
+        <TextBlock x:Name="SetMsg" VerticalAlignment="Center" Foreground="#64748B" FontSize="11" TextTrimming="CharacterEllipsis" Margin="0,0,190,0"/>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+          <Button x:Name="SetCancel" Content="取消" IsCancel="True"/>
+          <Button x:Name="SetSave" Content="保存设置" IsDefault="True" Background="#2563EB" Foreground="White" BorderBrush="#2563EB" FontWeight="SemiBold" Margin="8,0,0,0" Padding="18,0"/>
+        </StackPanel>
+      </Grid>
+    </Border>
+  </Grid>
+</Window>
+'@
+
+function Get-SetEl([string]$name){
+  if($script:setEls.ContainsKey($name)){ return $script:setEls[$name] }
+  return $null
+}
+
+function Show-SetMsg([string]$text, [switch]$Err){
+  $el = Get-SetEl 'SetMsg'
+  if($el){
+    $el.Text = $text
+    if($Err){ $el.Foreground = $script:warnBrush } else { $el.Foreground = $script:flatBrush }
+  }
+}
+
+function New-SetTextBox([string]$text, [double]$width){
+  $tb = New-Object System.Windows.Controls.TextBox
+  $tb.Text = $text
+  $tb.Width = $width
+  $tb.Height = 26
+  $tb.FontSize = 12
+  $tb.Padding = New-Object System.Windows.Thickness(4,2,4,2)
+  $tb.VerticalContentAlignment = [System.Windows.VerticalAlignment]::Center
+  $tb.Margin = New-Object System.Windows.Thickness(2,2,2,2)
+  return $tb
+}
+
+function Add-SettingsWatchRow([string]$code, [string]$name, [string]$qty, [string]$cost, [string]$hi, [string]$lo){
+  $panel = Get-SetEl 'SetWatchRows'
+  if(-not $panel){ return }
+  if($script:setRows.Count -eq 0){ $panel.Children.Clear() }
+  $row = New-Object System.Windows.Controls.Grid
+  $row.Margin = New-Object System.Windows.Thickness(2,2,2,2)
+  $c0 = New-Object System.Windows.Controls.ColumnDefinition
+  $c0.Width = New-Object System.Windows.GridLength(1, [System.Windows.GridUnitType]::Star)
+  [void]$row.ColumnDefinitions.Add($c0)
+  $c1 = New-Object System.Windows.Controls.ColumnDefinition
+  $c1.Width = New-Object System.Windows.GridLength(70)
+  [void]$row.ColumnDefinitions.Add($c1)
+  $c2 = New-Object System.Windows.Controls.ColumnDefinition
+  $c2.Width = New-Object System.Windows.GridLength(78)
+  [void]$row.ColumnDefinitions.Add($c2)
+  $c3 = New-Object System.Windows.Controls.ColumnDefinition
+  $c3.Width = New-Object System.Windows.GridLength(78)
+  [void]$row.ColumnDefinitions.Add($c3)
+  $c4 = New-Object System.Windows.Controls.ColumnDefinition
+  $c4.Width = New-Object System.Windows.GridLength(78)
+  [void]$row.ColumnDefinitions.Add($c4)
+  $c5 = New-Object System.Windows.Controls.ColumnDefinition
+  $c5.Width = New-Object System.Windows.GridLength(46)
+  [void]$row.ColumnDefinitions.Add($c5)
+
+  $sp = New-Object System.Windows.Controls.StackPanel
+  $sp.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+  $sp.Margin = New-Object System.Windows.Thickness(4,0,2,0)
+  $tbName = New-Object System.Windows.Controls.TextBlock
+  $tbName.Text = $name
+  $tbName.FontSize = 12
+  $tbName.FontWeight = [System.Windows.FontWeights]::SemiBold
+  $tbName.Foreground = $script:inkBrush
+  $tbName.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
+  $tbCode = New-Object System.Windows.Controls.TextBlock
+  $tbCode.Text = $code
+  $tbCode.FontSize = 9.5
+  $tbCode.Foreground = $script:mutedBrush
+  [void]$sp.Children.Add($tbName)
+  [void]$sp.Children.Add($tbCode)
+  [System.Windows.Controls.Grid]::SetColumn($sp, 0)
+  [void]$row.Children.Add($sp)
+
+  $tbQty = New-SetTextBox $qty 60
+  [System.Windows.Controls.Grid]::SetColumn($tbQty, 1)
+  [void]$row.Children.Add($tbQty)
+  $tbCost = New-SetTextBox $cost 68
+  [System.Windows.Controls.Grid]::SetColumn($tbCost, 2)
+  [void]$row.Children.Add($tbCost)
+  $tbHi = New-SetTextBox $hi 68
+  [System.Windows.Controls.Grid]::SetColumn($tbHi, 3)
+  [void]$row.Children.Add($tbHi)
+  $tbLo = New-SetTextBox $lo 68
+  [System.Windows.Controls.Grid]::SetColumn($tbLo, 4)
+  [void]$row.Children.Add($tbLo)
+
+  $del = New-Object System.Windows.Controls.Button
+  $del.Content = '删除'
+  $del.Width = 40
+  $del.Height = 26
+  $del.Padding = New-Object System.Windows.Thickness(0)
+  $del.FontSize = 10.5
+  $del.Margin = New-Object System.Windows.Thickness(2,2,0,2)
+  $del.Background = $script:flatBg
+  $del.Foreground = $script:flatBrush
+  $del.BorderThickness = New-Object System.Windows.Thickness(0)
+  $del.Cursor = [System.Windows.Input.Cursors]::Hand
+  [System.Windows.Controls.Grid]::SetColumn($del, 5)
+  [void]$row.Children.Add($del)
+
+  $obj = @{ code = $code; name = $name; Qty = $tbQty; Cost = $tbCost; Hi = $tbHi; Lo = $tbLo; Parent = $row }
+  $del.Tag = $obj
+  $del.Add_Click({
+    param($s, $e)
+    try {
+      $o = $s.Tag
+      $p = Get-SetEl 'SetWatchRows'
+      if($o -and $p -and $o.Parent){ [void]$p.Children.Remove($o.Parent) }
+      $script:setRows = @($script:setRows | Where-Object { $_ -ne $o })
+      if($script:setRows.Count -eq 0 -and $p){
+        $tv = New-Object System.Windows.Controls.TextBlock
+        $tv.Text = '还没有自选，在下面输入 6 位代码添加'
+        $tv.FontSize = 11
+        $tv.Foreground = $script:mutedBrush
+        $tv.Margin = New-Object System.Windows.Thickness(6,16,6,16)
+        $tv.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
+        [void]$p.Children.Add($tv)
+      }
+    } catch {}
+  })
+  [void]$panel.Children.Add($row)
+  $script:setRows += $obj
+}
+
+function Add-SettingsStock {
+  try {
+    $tb = Get-SetEl 'SetAddCode'
+    $hint = Get-SetEl 'SetAddHint'
+    $c = ''
+    if($tb){ $c = ([string]$tb.Text).Trim() }
+    if($c -notmatch '^\d{6}$'){
+      if($hint){ $hint.Text = '请输入 6 位股票 / 基金代码' }
+      return
+    }
+    foreach($r in $script:setRows){
+      if($r.code -eq $c){
+        if($hint){ $hint.Text = '这只已经在列表里了' }
+        return
+      }
+    }
+    $nm = ''
+    try {
+      $raw = Invoke-WebText ('https://qt.gtimg.cn/q=' + (ConvertTo-TxCode $c)) 'gbk' 2500
+      $m = [regex]::Match($raw, 'v_[a-z]{2}\d{6}="([^"]*)"')
+      if($m.Success){
+        $a = $m.Groups[1].Value.Split('~')
+        if($a.Length -gt 2 -and $a[1]){ $nm = [string]$a[1] }
+      }
+    } catch {}
+    if(-not $nm){ $nm = $c }
+    Add-SettingsWatchRow $c $nm '' '' '0' '0'
+    if($hint){ $hint.Text = ('已添加 ' + $nm) }
+    if($tb){ $tb.Text = '' }
+  } catch {}
+}
+
+function Add-SettingsIndexRow([int]$idx, [string]$name, [string]$code){
+  $panel = Get-SetEl 'SetIdxRows'
+  if(-not $panel){ return }
+  $row = New-Object System.Windows.Controls.Grid
+  $row.Margin = New-Object System.Windows.Thickness(0,3,0,3)
+  for($i = 0; $i -lt 3; $i++){
+    $cd = New-Object System.Windows.Controls.ColumnDefinition
+    if($i -eq 1){ $cd.Width = New-Object System.Windows.GridLength(1, [System.Windows.GridUnitType]::Star) }
+    else { $cd.Width = New-Object System.Windows.GridLength(130) }
+    [void]$row.ColumnDefinitions.Add($cd)
+  }
+  $lbl = New-Object System.Windows.Controls.TextBlock
+  $lbl.Text = ('指数 ' + ($idx + 1))
+  $lbl.FontSize = 12
+  $lbl.Foreground = $script:flatBrush
+  $lbl.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+  $lbl.Margin = New-Object System.Windows.Thickness(0,0,8,0)
+  [System.Windows.Controls.Grid]::SetColumn($lbl, 0)
+  [void]$row.Children.Add($lbl)
+  $tbName = New-SetTextBox $name 110
+  $tbName.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Left
+  [System.Windows.Controls.Grid]::SetColumn($tbName, 1)
+  [void]$row.Children.Add($tbName)
+  $tbCode = New-SetTextBox $code 110
+  $tbCode.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Left
+  [System.Windows.Controls.Grid]::SetColumn($tbCode, 2)
+  [void]$row.Children.Add($tbCode)
+  [void]$panel.Children.Add($row)
+  $script:setIdxRows += @{ Name = $tbName; Code = $tbCode }
+}
+
+function Populate-SettingsUI {
+  $e = $script:setEls
+  $acct = $script:acct
+  $cfg = $script:cfg
+  $user = ([string]$acct.user).Trim()
+  $syncLine = '本机数据目录：' + $script:DataDir
+  if($user){ $syncLine = '当前账户：' + $user + ' · 本机数据目录：' + $script:DataDir }
+  if($e['SetSyncLine']){ $e['SetSyncLine'].Text = $syncLine }
+  if($e['SetAccountUser']){ $e['SetAccountUser'].Text = $user }
+  if($e['SetWatchRows']){ $e['SetWatchRows'].Children.Clear() }
+  $script:setRows = @()
+  $eff = Build-EffectiveWatch $acct
+  if($eff.Count -eq 0 -and $e['SetWatchRows']){
+    $tv = New-Object System.Windows.Controls.TextBlock
+    $tv.Text = '还没有自选，在下面输入 6 位代码添加'
+    $tv.FontSize = 11
+    $tv.Foreground = $script:mutedBrush
+    $tv.Margin = New-Object System.Windows.Thickness(6,16,6,16)
+    $tv.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
+    [void]$e['SetWatchRows'].Children.Add($tv)
+  } else {
+    foreach($w in $eff){
+      $qtyTxt = ''; $costTxt = ''
+      if([double]$w.qty -gt 0){ $qtyTxt = ([double]$w.qty).ToString('0.##') }
+      if([double]$w.cost -gt 0){ $costTxt = ([double]$w.cost).ToString('0.###') }
+      $hiTxt = '0'; $loTxt = '0'
+      if([double]$w.alertHigh -gt 0){ $hiTxt = ([double]$w.alertHigh).ToString('0.###') }
+      if([double]$w.alertLow -gt 0){ $loTxt = ([double]$w.alertLow).ToString('0.###') }
+      Add-SettingsWatchRow ([string]$w.code) ([string]$w.name) $qtyTxt $costTxt $hiTxt $loTxt
+    }
+  }
+  if($e['SetAlertPrice']){ $e['SetAlertPrice'].IsChecked = [bool]$cfg.alerts.price }
+  if($e['SetAlertLimit']){ $e['SetAlertLimit'].IsChecked = [bool]$cfg.alerts.limit }
+  if($e['SetAlertSwing']){ $e['SetAlertSwing'].IsChecked = [bool]$cfg.alerts.swing }
+  if($e['SetAlertBreadth']){ $e['SetAlertBreadth'].IsChecked = [bool]$cfg.alerts.breadth }
+  if($e['SetAlertPct']){ $e['SetAlertPct'].Text = ([double]$cfg.alertPercent).ToString('0.##') }
+  if($e['SetInterval']){ $e['SetInterval'].Text = [string]$cfg.interval }
+  if($e['SetSentEvery']){ $e['SetSentEvery'].Text = [string]$cfg.sentimentEvery }
+  if($e['SetIdxRows']){ $e['SetIdxRows'].Children.Clear() }
+  $script:setIdxRows = @()
+  $idx = @($cfg.indexes)
+  for($i = 0; $i -lt 3; $i++){
+    $nm = ''; $cd = ''
+    if($i -lt $idx.Count){ $nm = [string]$idx[$i].name; $cd = [string]$idx[$i].code }
+    Add-SettingsIndexRow $i $nm $cd
+  }
+  if($e['SetHkTogglePet']){ $e['SetHkTogglePet'].Text = [string]$cfg.hotkeys.togglePet }
+  if($e['SetHkTogglePanel']){ $e['SetHkTogglePanel'].Text = [string]$cfg.hotkeys.togglePanel }
+  if($e['SetHkRefresh']){ $e['SetHkRefresh'].Text = [string]$cfg.hotkeys.refresh }
+  if($e['SetHkSettings']){ $e['SetHkSettings'].Text = [string]$cfg.hotkeys.settings }
+  if($e['SetHkOpenApp']){ $e['SetHkOpenApp'].Text = [string]$cfg.hotkeys.openApp }
+  if($e['SetAutoStart']){ $e['SetAutoStart'].IsChecked = [bool]$cfg.autoStart }
+  if($e['SetDataPath']){ $e['SetDataPath'].Text = ('数据目录：' + $script:DataDir) }
+  if($e['SetHotkeyHint']){
+    $okCount = @($script:hotkeyRegistered.Keys).Count
+    $e['SetHotkeyHint'].Text = ('当前已生效 ' + $okCount + ' / 5 个全局快捷键')
+  }
+  if($e['SetMsg']){ $e['SetMsg'].Text = '' }
+}
+
+function Reset-SettingsDefault {
+  try {
+    $r = [System.Windows.MessageBox]::Show($script:setWin, '确定恢复默认配置？会清空本机的自选、持仓、到价与快捷键设置（不影响平台账户）。', '恢复默认配置', [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
+    if($r -ne [System.Windows.MessageBoxResult]::Yes){ return }
+    $script:cfg = Get-DefaultSettings
+    $script:acct = Get-DefaultAccount
+    [void](Write-SettingsFile $script:settingsPath $script:cfg)
+    [void](Write-AccountFile $script:accountPath $script:acct)
+    try { $script:acctMtime = (Get-Item $script:accountPath).LastWriteTimeUtc } catch {}
+    $script:acctSig = ''
+    Apply-AccountData $script:acct -Silent
+    Build-IndexCells
+    if($script:lastData){ Apply-Data $script:lastData }
+    Register-AllHotkeys
+    [void](Set-AutoStart ([bool]$script:cfg.autoStart))
+    Populate-SettingsUI
+    Show-SetMsg '已恢复默认配置并生效'
+    Write-PetLog 'settings reset default'
+  } catch {}
+}
+
+function Save-SettingsFromUI {
+  try {
+    $e = $script:setEls
+    $interval = 0
+    if(-not [int]::TryParse((([string]$e['SetInterval'].Text) + '').Trim(), [ref]$interval) -or $interval -lt 1 -or $interval -gt 60){
+      Show-SetMsg '行情刷新间隔请填 1 ~ 60 的整数' -Err; return
+    }
+    $sentEvery = 0
+    if(-not [int]::TryParse((([string]$e['SetSentEvery'].Text) + '').Trim(), [ref]$sentEvery) -or $sentEvery -lt 5 -or $sentEvery -gt 600){
+      Show-SetMsg '涨跌家数刷新间隔请填 5 ~ 600 的整数' -Err; return
+    }
+    $pct = 0.0
+    $pctTxt = (([string]$e['SetAlertPct'].Text) + '').Trim()
+    if(-not [double]::TryParse($pctTxt, [ref]$pct) -or $pct -lt 0 -or $pct -gt 20){
+      Show-SetMsg '急拉急跌阈值请填 0 ~ 20 的数字' -Err; return
+    }
+    $user = (([string]$e['SetAccountUser'].Text) + '').Trim()
+    if($user.Length -gt 20){ Show-SetMsg '账户名最多 20 个字符' -Err; return }
+    $wl = @()
+    $hold = @{}
+    foreach($r in $script:setRows){
+      $code = [string]$r.code
+      $qty = 0.0; $cost = 0.0; $hi = 0.0; $lo = 0.0
+      $qt = (([string]$r.Qty.Text) + '').Trim()
+      if($qt){ if(-not [double]::TryParse($qt, [ref]$qty) -or $qty -lt 0){ Show-SetMsg ($code + ' 的持仓数量请填非负数字') -Err; return } }
+      $ct = (([string]$r.Cost.Text) + '').Trim()
+      if($ct){ if(-not [double]::TryParse($ct, [ref]$cost) -or $cost -lt 0){ Show-SetMsg ($code + ' 的成本价请填非负数字') -Err; return } }
+      $ht = (([string]$r.Hi.Text) + '').Trim()
+      if($ht){ if(-not [double]::TryParse($ht, [ref]$hi) -or $hi -lt 0){ Show-SetMsg ($code + ' 的到价上限请填非负数字') -Err; return } }
+      $lt = (([string]$r.Lo.Text) + '').Trim()
+      if($lt){ if(-not [double]::TryParse($lt, [ref]$lo) -or $lo -lt 0){ Show-SetMsg ($code + ' 的到价下限请填非负数字') -Err; return } }
+      if($qty -gt 0 -and $cost -le 0){ Show-SetMsg ($code + ' 填了持仓数量时请同时填成本价') -Err; return }
+      if($hi -gt 0 -and $lo -gt 0 -and $hi -lt $lo){ Show-SetMsg ($code + ' 的到价上限不能低于下限') -Err; return }
+      $wl += @{ code = $code; name = [string]$r.name; alertHigh = $hi; alertLow = $lo }
+      if($qty -gt 0){ $hold[$code] = @{ qty = $qty; cost = $cost } }
+    }
+    $idx = @()
+    foreach($r in $script:setIdxRows){
+      $codeTxt = (([string]$r.Code.Text) + '').Trim()
+      if(-not $codeTxt){ continue }
+      $cd = ConvertTo-IndexCode $codeTxt
+      if($cd -notmatch '^(sh|sz|bj)\d{6}$'){ Show-SetMsg ('指数代码格式不对：' + $codeTxt + '（如 sh000001）') -Err; return }
+      $nm = (([string]$r.Name.Text) + '').Trim()
+      if(-not $nm){ $nm = $cd }
+      $idx += @{ code = $cd; name = $nm }
+    }
+    if($idx.Count -le 0){ Show-SetMsg '至少填写一个指数代码' -Err; return }
+    $hk = @{}
+    $names = @{ togglePet = '显示 / 隐藏桌宠'; togglePanel = '收起 / 展开行情'; refresh = '立即刷新'; settings = '打开设置'; openApp = '打开盯盘台' }
+    $seenLabels = @{}
+    foreach($k in @('togglePet','togglePanel','refresh','settings','openApp')){
+      $elName = 'SetHk' + $k.Substring(0, 1).ToUpper() + $k.Substring(1)
+      $txt = ''
+      if($e.ContainsKey($elName) -and $e[$elName]){ $txt = (([string]$e[$elName].Text) + '').Trim() }
+      $spec = ConvertTo-HotkeySpec $txt
+      if(-not $spec.ok){ Show-SetMsg ('快捷键「' + $names[$k] + '」无效：' + $spec.error) -Err; return }
+      if($seenLabels.ContainsKey($spec.label)){ Show-SetMsg ('快捷键重复：' + $spec.label) -Err; return }
+      $seenLabels[$spec.label] = $k
+      $hk[$k] = $spec.label
+    }
+    $cfg = @{
+      version = 1
+      interval = $interval
+      sentimentEvery = $sentEvery
+      alertPercent = $pct
+      alerts = @{
+        price = [bool]$e['SetAlertPrice'].IsChecked
+        limit = [bool]$e['SetAlertLimit'].IsChecked
+        swing = [bool]$e['SetAlertSwing'].IsChecked
+        breadth = [bool]$e['SetAlertBreadth'].IsChecked
+      }
+      hotkeys = $hk
+      autoStart = [bool]$e['SetAutoStart'].IsChecked
+      indexes = $idx
+    }
+    $now = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
+    $src = [string]$script:acct.source
+    if($src -ne 'platform'){ $src = 'local' }
+    $acct = @{ user = $user; source = $src; updatedAt = $now; watchlist = $wl; holdings = $hold; cash = [double]$script:acct.cash }
+    if(-not (Write-SettingsFile $script:settingsPath $cfg)){ Show-SetMsg '写入 settings.json 失败，请检查数据目录权限' -Err; return }
+    if(-not (Write-AccountFile $script:accountPath $acct)){ Show-SetMsg '写入 account.json 失败，请检查数据目录权限' -Err; return }
+    $script:cfg = Read-SettingsFile $script:settingsPath
+    $script:acct = Read-AccountFile $script:accountPath
+    try { $script:acctMtime = (Get-Item $script:accountPath).LastWriteTimeUtc } catch {}
+    $script:acctSig = ''
+    Apply-AccountData $script:acct -Silent
+    Build-IndexCells
+    if($script:lastData){ Apply-Data $script:lastData }
+    Register-AllHotkeys
+    $autoOk = Set-AutoStart ([bool]$script:cfg.autoStart)
+    if(-not $autoOk){ Show-SetMsg '设置已保存，但写入开机自启注册表失败' -Err; Write-PetLog 'autostart failed'; return }
+    Write-PetLog ('settings saved: interval={0} watch={1} holdings={2}' -f $script:cfg.interval, @($wl).Count, @($hold.Keys).Count)
+    try { $script:setWin.Close() } catch {}
+    Show-Bubble '设置已保存' 2.5 -Calm
+  } catch {
+    Show-SetMsg ('保存失败：' + $_.Exception.Message) -Err
+    Write-PetLog ('settings save error: ' + $_.Exception.Message)
+  }
+}
+
+function Open-Settings {
+  if($script:settingsOpen){
+    try { if($script:setWin){ $script:setWin.Activate() } } catch {}
+    return
+  }
+  try {
+    $script:cfg = Read-SettingsFile $script:settingsPath
+    $script:acct = Read-AccountFile $script:accountPath
+    $x = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml]$script:settingsXaml)))
+    $script:setWin = $x
+    $script:setEls = @{}
+    foreach($n in @('SetSyncLine','SetAccountUser','SetWatchRows','SetAddCode','SetAddBtn','SetAddHint','SetAlertPrice','SetAlertLimit','SetAlertSwing','SetAlertBreadth','SetAlertPct','SetInterval','SetSentEvery','SetIdxRows','SetHkTogglePet','SetHkTogglePanel','SetHkRefresh','SetHkSettings','SetHkOpenApp','SetAutoStart','SetHotkeyHint','SetOpenDir','SetResetDefault','SetDataPath','SetMsg','SetCancel','SetSave')){
+      try { $script:setEls[$n] = $x.FindName($n) } catch { $script:setEls[$n] = $null }
+    }
+    $script:settingsOpen = $true
+    Populate-SettingsUI
+    if($SettingsTab -gt 0 -and $SettingsTab -lt 4){
+      try { $tabs = $x.FindName('SetTabs'); if($tabs){ $tabs.SelectedIndex = $SettingsTab } } catch {}
+    }
+    $btn = Get-SetEl 'SetAddBtn'
+    if($btn){ $btn.Add_Click({ Add-SettingsStock }) }
+    $inp = Get-SetEl 'SetAddCode'
+    if($inp){
+      $inp.Add_KeyDown({
+        param($s, $e)
+        if($e.Key -eq [System.Windows.Input.Key]::Return){ Add-SettingsStock; $e.Handled = $true }
+      })
+    }
+    $btn = Get-SetEl 'SetCancel'
+    if($btn){ $btn.Add_Click({ try { $script:setWin.Close() } catch {} }) }
+    $btn = Get-SetEl 'SetSave'
+    if($btn){ $btn.Add_Click({ Save-SettingsFromUI }) }
+    $btn = Get-SetEl 'SetOpenDir'
+    if($btn){ $btn.Add_Click({ try { Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $script:DataDir + '"') } catch {} }) }
+    $btn = Get-SetEl 'SetResetDefault'
+    if($btn){ $btn.Add_Click({ Reset-SettingsDefault }) }
+    $x.Add_Closed({
+      $script:settingsOpen = $false
+      $script:setWin = $null
+    })
+    Write-PetLog 'settings opened'
+    [void]$x.ShowDialog()
+  } catch {
+    $script:settingsOpen = $false
+    Write-PetLog ('settings open error: ' + $_.Exception.Message)
+  }
+}
+
 # ==================== 交互与启动 ====================
 Build-WatchRows
 Build-IndexCells
+Update-WatchHeader
 Apply-Face
+Initialize-Tray
 
 # 左键：拖动或点击（未移动则说话）
 $script:win.Add_MouseLeftButtonDown({
@@ -1460,6 +2606,7 @@ $script:win.Add_Loaded({
     }
     $script:anchorBottom = $true
     Start-Breathe
+    if($script:hwnd -eq [IntPtr]::Zero){ Initialize-Hotkeys }
   } catch {}
 })
 
@@ -1481,6 +2628,9 @@ $script:win.Add_SizeChanged({
 
 $script:win.Add_Closing({
   try { Save-State } catch {}
+  try { Unregister-AllHotkeys } catch {}
+  try { Stop-Tray } catch {}
+  try { if($script:settingsOpen -and $script:setWin){ $script:setWin.Close() } } catch {}
   try {
     if($script:fetcher -and -not $script:fetcher.HasExited){ Stop-Process -Id $script:fetcher.Id -Force -ErrorAction SilentlyContinue }
   } catch {}
@@ -1489,6 +2639,7 @@ $script:win.Add_Closing({
   } catch {}
   try { if($script:timer){ $script:timer.Stop() } } catch {}
   try { $script:mutex.ReleaseMutex() } catch {}
+  Write-PetLog 'ui closing'
 })
 
 # 右键菜单
@@ -1496,54 +2647,25 @@ try {
   $mi = $script:win.FindName('MenuItemToggle')
   if($mi){ $mi.Add_Click({ Set-Collapsed (-not $script:collapsed); Save-State }) }
   $mi = $script:win.FindName('MenuItemRefresh')
-  if($mi){ $mi.Add_Click({ $script:dataMtime = [DateTime]::MinValue; Tick-All }) }
-  $mi = $script:win.FindName('MenuItemReload')
-  if($mi){
-    $mi.Add_Click({
-      $script:cfg = Read-PetConfig $script:configPath
-      $script:acctMtime = [DateTime]::MinValue
-      $script:acctSig = ''
-      if(Test-Path $script:accountPath){
-        Load-AccountFile
-      } else {
-        $script:usingAcct = $false
-        $script:effWatch = @()
-        $script:acctUser = ''
-        Set-Text $script:els['WatchTitle'] '自选 / 持仓'
-        Build-WatchRows
-      }
-      Build-IndexCells
-      $script:dataMtime = [DateTime]::MinValue
-      Show-Bubble '配置已重新载入' 2.5 -Calm
-    })
-  }
-  $mi = $script:win.FindName('MenuItemConfig')
-  if($mi){
-    $mi.Add_Click({
-      try { Start-Process -FilePath 'notepad.exe' -ArgumentList ('"' + $script:configPath + '"') } catch {}
-    })
-  }
+  if($mi){ $mi.Add_Click({ Invoke-Refresh }) }
+  $mi = $script:win.FindName('MenuItemSettings')
+  if($mi){ $mi.Add_Click({ Open-Settings }) }
   $mi = $script:win.FindName('MenuItemOpenApp')
-  if($mi){
-    $mi.Add_Click({
-      try {
-        $p = Join-Path (Split-Path -Parent $script:RootDir) 'index.html'
-        if(Test-Path $p){ Start-Process $p }
-      } catch {}
-    })
-  }
+  if($mi){ $mi.Add_Click({ Open-PlatformPage }) }
+  $mi = $script:win.FindName('MenuItemHide')
+  if($mi){ $mi.Add_Click({ Hide-PetWindow }) }
   $mi = $script:win.FindName('MenuItemExit')
   if($mi){ $mi.Add_Click({ try { $script:win.Close() } catch {} }) }
 } catch {}
 
 # 启动数据子进程（隐藏窗口）
 try {
-  $argStr = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -FetchLoop -DataFile "{1}" -ConfigFile "{2}" -AccountFile "{3}"' -f $PSCommandPath, $script:dataFile, $script:configPath, $script:accountPath
+  $argStr = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -FetchLoop -DataDir "{1}"' -f $PSCommandPath, $script:DataDir
   $script:fetcher = Start-Process -FilePath 'powershell.exe' -ArgumentList $argStr -WindowStyle Hidden -PassThru
 } catch {}
 # 启动本机账户桥接子进程（隐藏窗口，仅监听 127.0.0.1）
 try {
-  $bridgeArgs = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -BridgeLoop -AccountFile "{1}" -Port {2}' -f $PSCommandPath, $script:accountPath, $Port
+  $bridgeArgs = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -BridgeLoop -DataDir "{1}" -Port {2}' -f $PSCommandPath, $script:DataDir, $Port
   $script:bridge = Start-Process -FilePath 'powershell.exe' -ArgumentList $bridgeArgs -WindowStyle Hidden -PassThru
 } catch {}
 
@@ -1553,15 +2675,33 @@ $script:timer.Interval = [TimeSpan]::FromMilliseconds(350)
 $script:timer.Add_Tick({ Tick-All })
 $script:timer.Start()
 
-# 调试参数：-AutoClose 秒后自动关闭；-Shot 指定路径保存窗口截图
+# 调试参数：-AutoClose 秒后自动关闭；-Shot 指定路径保存窗口截图；-AutoOpenSettings / -AutoSaveSettings 自动打开（并保存）设置窗口
 if($AutoClose -gt 0){
   $closeTimer = New-Object System.Windows.Threading.DispatcherTimer
   $closeTimer.Interval = [TimeSpan]::FromSeconds($AutoClose)
   $closeTimer.Add_Tick({
     $closeTimer.Stop()
+    try { if($script:settingsOpen -and $script:setWin){ $script:setWin.Close() } } catch {}
     try { $script:win.Close() } catch {}
   })
   $closeTimer.Start()
+}
+if($AutoOpenSettings){
+  $setOpenTimer = New-Object System.Windows.Threading.DispatcherTimer
+  $setOpenTimer.Interval = [TimeSpan]::FromMilliseconds(1500)
+  $setOpenTimer.Add_Tick({
+    $setOpenTimer.Stop()
+    try {
+      if($AutoSaveSettings){
+        $saveTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $saveTimer.Interval = [TimeSpan]::FromMilliseconds(900)
+        $saveTimer.Add_Tick({ $saveTimer.Stop(); try { Save-SettingsFromUI } catch {} })
+        $saveTimer.Start()
+      }
+      Open-Settings
+    } catch {}
+  })
+  $setOpenTimer.Start()
 }
 if($Shot){
   $shotTimer = New-Object System.Windows.Threading.DispatcherTimer
@@ -1579,6 +2719,8 @@ try {
   $errFile = Join-Path $env:TEMP 'dingpantai-pet-error.log'
   try { [IO.File]::WriteAllText($errFile, "UI error: $($_.Exception.Message)`n$($_.ScriptStackTrace)") } catch {}
 } finally {
+  try { Unregister-AllHotkeys } catch {}
+  try { Stop-Tray } catch {}
   try {
     if($script:fetcher -and -not $script:fetcher.HasExited){ Stop-Process -Id $script:fetcher.Id -Force -ErrorAction SilentlyContinue }
   } catch {}
