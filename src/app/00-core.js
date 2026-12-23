@@ -1,7 +1,7 @@
 
 (function(){
 'use strict';
-var APP_VERSION = '2.1.0';
+var APP_VERSION = '2.1.1';
 
 /* 未登录不启动主应用：登录后刷新页面再按账号命名空间加载数据 */
 var AUTH = window.DP_AUTH || null;

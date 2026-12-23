@@ -135,7 +135,8 @@ src/
    └─ 90-init.js        启动流程
 tools/
 ├─ build.js             构建与静态校验
-└─ smoke.js             无头浏览器冒烟测试
+├─ smoke.js             无头浏览器冒烟测试
+└─ release-notes.js     从 CHANGELOG.md 提取版本说明，生成 GitHub Release 文案
 desktop/
 ├─ pet.ps1             桌宠主程序（界面 / 设置 / 托盘 / 快捷键 / 数据与桥接子进程）
 ├─ install.ps1         安装脚本：复制文件、编译启动器、快捷方式、自启、卸载入口
@@ -154,12 +155,27 @@ desktop/
 | `npm run build` | 拼接 `src/` 生成 `index.html`，并校验版本号、占位符、重复 id、JS 语法 |
 | `npm run smoke` | 起本地服务 + 无头 Chrome，执行 27 项冒烟检查 |
 | `npm run check` | 等价于 `build` + `smoke`，提交前跑这个 |
+| `node tools/release-notes.js vX.Y.Z [文件]` | 从 `CHANGELOG.md` 生成该版本的 GitHub Release 更新说明 |
 
 约定：
 
 - 只改 `src/` 与 `tools/`，`index.html` 由构建生成
 - `package.json` 的 `version`、`APP_VERSION`、页脚版本号三处必须一致，构建会拦截不一致
 - 新增 `src/app/*.js` 时，文件名前缀决定拼接顺序
+- 每次发版必须同步更新 `CHANGELOG.md` 与 GitHub Release 说明（见下方发布流程）
+
+发布流程：
+
+1. 在 `CHANGELOG.md` 顶部新增 `## vX.Y.Z — YYYY-MM-DD` 并写完整更新说明
+2. 同步版本号：`package.json`、`src/app/00-core.js` `APP_VERSION`、`src/index.template.html` 页脚、`desktop/install.ps1` 的 `$version`
+3. `npm run check`
+4. `dev` 提交推送后合并 `main`，打附注标签 `git tag -a vX.Y.Z -m "vX.Y.Z"` 并推送
+5. 生成并发布 GitHub Release（必须带更新说明）：
+   ```bash
+   node tools/release-notes.js vX.Y.Z release-notes.md
+   gh release create vX.Y.Z --title "vX.Y.Z" --notes-file release-notes.md --latest
+   ```
+6. `gh release view vX.Y.Z` 确认说明与 Latest 状态
 
 分支模型：
 
