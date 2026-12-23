@@ -20,7 +20,7 @@ if(-not $Silent){
 
 try {
   Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    $_.Name -eq 'DingPaiTaiPet.exe' -or ($_.Name -eq 'powershell.exe' -and $_.CommandLine -match 'pet\.ps1')
+    $_.ProcessId -ne $PID -and ($_.Name -eq 'DingPaiTaiPet.exe' -or ($_.Name -eq 'powershell.exe' -and $_.CommandLine -match '-File\s+(?:"[^"]*\\pet\.ps1"|\S*\\pet\.ps1)(?:\s|$)'))
   } | ForEach-Object {
     try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
   }

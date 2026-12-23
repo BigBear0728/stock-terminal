@@ -71,9 +71,9 @@ npx serve .
 双击 desktop/安装桌宠.bat
 ```
 
-安装到 `%LOCALAPPDATA%\Programs\DingPaiTai`，创建开始菜单 / 桌面快捷方式，开启开机自启，并在 Windows「设置 → 应用」注册卸载入口。安装目录内有启动器、桌宠程序与平台页面副本，打开后直接显示桌宠。卸载可在 Windows 应用列表操作，或运行安装目录下的 `uninstall.ps1`。
+打开安装界面后可修改安装位置（默认 `%LOCALAPPDATA%\Programs\DingPaiTai` 或上次安装目录，可点「浏览…」选择文件夹），并勾选或取消「开机自动启动桌宠」。安装会创建开始菜单 / 桌面快捷方式、在 Windows「设置 → 应用」注册卸载入口，安装目录内有启动器、桌宠程序与平台页面副本，打开后直接显示桌宠。开机自启之后可在桌宠设置「快捷键与其他」中随时开关。卸载可在 Windows 应用列表操作，或运行安装目录下的 `uninstall.ps1`。
 
-不安装也可双击 `desktop/启动桌宠.bat` 直接运行。
+不安装也可双击 `desktop/启动桌宠.bat` 直接运行。脚本安装可使用 `install.ps1` 参数：`-InstallDir <目录>`、`-NoAutoStart`、`-NoLaunch`、`-SkipShortcuts`、`-SkipRegistry`。
 
 **使用**
 
