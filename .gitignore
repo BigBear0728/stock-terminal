@@ -14,3 +14,7 @@ dingpantai-backup-*.json
 Thumbs.db
 .vscode/
 .idea/
+
+# 桌面桌宠运行态（窗口位置 / 配置草稿等本机状态）
+desktop/pet-state.json
+desktop/.pet-*
