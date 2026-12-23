@@ -12,7 +12,7 @@ $repoRoot = Split-Path -Parent $srcDir
 if(-not $InstallDir){ $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\DingPaiTai' }
 $InstallDir = [IO.Path]::GetFullPath($InstallDir)
 
-$version = '2.0.1'
+$version = '2.1.0'
 try {
   $pkg = Join-Path $repoRoot 'package.json'
   if(Test-Path $pkg){ $version = [string](Get-Content $pkg -Raw -Encoding UTF8 | ConvertFrom-Json).version }

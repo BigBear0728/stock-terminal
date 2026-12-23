@@ -102,7 +102,6 @@ npx serve .
 **数据存储**（`%LOCALAPPDATA%\DingPaiTai`）
 
 - `settings.json` 设置、`account.json` 账户自选 / 持仓、`state.json` 窗口状态、`cache/pet-data.json` 行情缓存、`logs/pet.log` 日志
-- 旧版 `desktop/pet-config.json`、`pet-account.json`、`pet-state.json` 首次启动时自动迁移
 
 **提醒**
 
@@ -139,8 +138,7 @@ desktop/
 ├─ uninstall.ps1       卸载脚本
 ├─ launcher.cs         启动器源码（安装时编译为 DingPaiTaiPet.exe）
 ├─ 安装桌宠.bat         一键安装
-├─ 启动桌宠.bat         免安装运行
-└─ pet-config.json     旧版配置示例（首次启动自动迁移）
+└─ 启动桌宠.bat         免安装运行
 ```
 
 ## 开发

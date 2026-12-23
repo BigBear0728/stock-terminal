@@ -17,8 +17,7 @@
 
 $script:RootDir = $PSScriptRoot
 if(-not $script:RootDir){ $script:RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
-$script:defaultDataDir = Join-Path $env:LOCALAPPDATA 'DingPaiTai'
-if($DataDir){ $script:DataDir = $DataDir } else { $script:DataDir = $script:defaultDataDir }
+if($DataDir){ $script:DataDir = $DataDir } else { $script:DataDir = Join-Path $env:LOCALAPPDATA 'DingPaiTai' }
 $script:dataFile = Join-Path $script:DataDir 'cache\pet-data.json'
 $script:settingsPath = Join-Path $script:DataDir 'settings.json'
 $script:accountPath = Join-Path $script:DataDir 'account.json'
@@ -250,26 +249,6 @@ function Read-AccountFile([string]$path){
   } catch { return Get-DefaultAccount }
 }
 
-function ConvertFrom-LegacyConfig([string]$path){
-  $acct = @{ user = ''; source = 'local'; updatedAt = 0; watchlist = @(); holdings = @{}; cash = 0.0 }
-  if(-not (Test-Path $path)){ return $acct }
-  try {
-    $j = ConvertFrom-Json ([IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8))
-    $seen = @{}
-    foreach($w in @($j.watchlist)){
-      if(-not $w -or -not $w.code){ continue }
-      $c = ConvertTo-PlainCode ([string]$w.code)
-      if($c -notmatch '^\d{6}$' -or $seen.ContainsKey($c)){ continue }
-      $seen[$c] = $true
-      $acct.watchlist += @{ code = $c; name = ([string]$w.name); alertHigh = (To-Num $w.alertHigh); alertLow = (To-Num $w.alertLow) }
-      $qty = To-Num $w.qty
-      $cost = To-Num $w.cost
-      if($qty -gt 0){ $acct.holdings[$c] = @{ qty = $qty; cost = $cost } }
-    }
-  } catch {}
-  return $acct
-}
-
 function Build-EffectiveWatch($acct){
   $list = @()
   if(-not $acct){ return $list }
@@ -309,73 +288,14 @@ function Build-EffectiveWatch($acct){
 
 function Initialize-DataDir {
   try {
-    if(-not (Test-Path $script:DataDir)){ [void](New-Item -ItemType Directory -Path $script:DataDir -Force) }
-    $cacheDir = Join-Path $script:DataDir 'cache'
-    if(-not (Test-Path $cacheDir)){ [void](New-Item -ItemType Directory -Path $cacheDir -Force) }
-    $logDir = Join-Path $script:DataDir 'logs'
-    if(-not (Test-Path $logDir)){ [void](New-Item -ItemType Directory -Path $logDir -Force) }
+    foreach($sub in @('', 'cache', 'logs')){
+      $d = $script:DataDir
+      if($sub){ $d = Join-Path $script:DataDir $sub }
+      if(-not (Test-Path $d)){ [void](New-Item -ItemType Directory -Path $d -Force) }
+    }
   } catch {}
-  $isDefault = ($script:DataDir -eq $script:defaultDataDir)
-  $legacyCfgPath = Join-Path $script:RootDir 'pet-config.json'
-  $legacyAcctPath = Join-Path $script:RootDir 'pet-account.json'
-  $legacyStatePath = Join-Path $script:RootDir 'pet-state.json'
-  # 设置
-  if(-not (Test-Path $script:settingsPath)){
-    $s = Get-DefaultSettings
-    if($isDefault -and (Test-Path $legacyCfgPath)){
-      try {
-        $j = ConvertFrom-Json ([IO.File]::ReadAllText($legacyCfgPath, [System.Text.Encoding]::UTF8))
-        if($j.interval -and [int]$j.interval -ge 1){ $s.interval = [int]$j.interval }
-        if($j.sentimentEvery -and [int]$j.sentimentEvery -ge 5){ $s.sentimentEvery = [int]$j.sentimentEvery }
-        if($j.alertPercent -and [double]$j.alertPercent -gt 0){ $s.alertPercent = [double]$j.alertPercent }
-        if($j.indexes){
-          $list = @()
-          foreach($ix in @($j.indexes)){
-            if(-not $ix -or -not $ix.code){ continue }
-            $list += @{ code = (ConvertTo-IndexCode ([string]$ix.code)); name = ([string]$ix.name) }
-            if($list.Count -ge 3){ break }
-          }
-          if($list.Count -gt 0){ $s.indexes = $list }
-        }
-      } catch {}
-    }
-    [void](Write-SettingsFile $script:settingsPath $s)
-  }
-  # 账户
-  if(-not (Test-Path $script:accountPath)){
-    $acct = $null
-    if($isDefault){
-      $legacyFromCfg = $null
-      if(Test-Path $legacyCfgPath){ $legacyFromCfg = ConvertFrom-LegacyConfig $legacyCfgPath }
-      if(Test-Path $legacyAcctPath){
-        try {
-          $la = Normalize-Account (ConvertFrom-Json ([IO.File]::ReadAllText($legacyAcctPath, [System.Text.Encoding]::UTF8)))
-          $la.source = 'platform'
-          if($la.updatedAt -le 0){ $la.updatedAt = [DateTimeOffset]::Now.ToUnixTimeMilliseconds() }
-          if($legacyFromCfg){
-            $map = @{}
-            foreach($w in @($legacyFromCfg.watchlist)){ $map[[string]$w.code] = $w }
-            foreach($w in @($la.watchlist)){
-              if($map.ContainsKey([string]$w.code)){
-                $w.alertHigh = [double]$map[[string]$w.code].alertHigh
-                $w.alertLow = [double]$map[[string]$w.code].alertLow
-              }
-            }
-          }
-          if(@($la.watchlist).Count -gt 0 -or @($la.holdings.Keys).Count -gt 0){ $acct = $la }
-        } catch {}
-      }
-      if(-not $acct -and $legacyFromCfg -and (@($legacyFromCfg.watchlist).Count -gt 0 -or @($legacyFromCfg.holdings.Keys).Count -gt 0)){
-        $acct = $legacyFromCfg
-      }
-    }
-    if(-not $acct){ $acct = Get-DefaultAccount }
-    [void](Write-AccountFile $script:accountPath $acct)
-  }
-  # 窗口状态
-  if($isDefault -and (-not (Test-Path $script:statePath)) -and (Test-Path $legacyStatePath)){
-    try { Copy-Item -Path $legacyStatePath -Destination $script:statePath -Force } catch {}
-  }
+  if(-not (Test-Path $script:settingsPath)){ [void](Write-SettingsFile $script:settingsPath (Get-DefaultSettings)) }
+  if(-not (Test-Path $script:accountPath)){ [void](Write-AccountFile $script:accountPath (Get-DefaultAccount)) }
 }
 
 # ==================== 网络与解析（供 -FetchLoop 使用） ====================
@@ -2002,14 +1922,6 @@ function Stop-Tray {
 # 开机自动启动（HKCU Run）
 $script:autoStartKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $script:autoStartName = 'DingPaiTaiPet'
-function Test-AutoStart {
-  try {
-    $item = Get-ItemProperty -Path $script:autoStartKey -ErrorAction Stop
-    $prop = $item.PSObject.Properties[$script:autoStartName]
-    if($prop){ return [bool]$prop.Value }
-    return $false
-  } catch { return $false }
-}
 function Set-AutoStart([bool]$on){
   try {
     if($on){
