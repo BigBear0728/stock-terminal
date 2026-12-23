@@ -1,8 +1,11 @@
 ﻿param(
   [switch]$FetchLoop,
   [switch]$FetchOnce,
+  [switch]$BridgeLoop,
   [string]$DataFile = '',
   [string]$ConfigFile = '',
+  [string]$AccountFile = '',
+  [int]$Port = 17321,
   [double]$AutoClose = 0,
   [string]$Shot = ''
 )
@@ -10,17 +13,20 @@
 # ==================== 盯盘桌宠（Windows 独立桌面小工具） ====================
 # 运行环境：Windows PowerShell 5.1（系统自带，无需安装任何依赖）
 # 玩法：双击「启动桌宠.bat」；拖动移动，点击说话，右键菜单可编辑配置 / 打开盯盘台 / 退出
-# 架构：本脚本同时承担两个角色
+# 架构：本脚本承担三个角色
 #   1) -FetchLoop 拉数据模式：隐藏子进程循环拉取腾讯行情 + 东财涨跌分布 / 涨跌停，写入临时 JSON
-#   2) 默认 UI 模式：WPF 透明置顶窗口，读临时 JSON 渲染桌宠、自选/持仓、大盘情绪与提醒气泡
+#   2) -BridgeLoop 账户桥接模式：监听本机 127.0.0.1:17321，接收盯盘台页面推送的当前账户自选 / 持仓，写入 pet-account.json
+#   3) 默认 UI 模式：WPF 透明置顶窗口，读临时 JSON 渲染桌宠、自选/持仓、大盘情绪与提醒气泡
 # ====================
 
 $script:RootDir = $PSScriptRoot
 if(-not $script:RootDir){ $script:RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
 if(-not $DataFile){ $DataFile = Join-Path $env:TEMP 'dingpantai-pet-data.json' }
 if(-not $ConfigFile){ $ConfigFile = Join-Path $script:RootDir 'pet-config.json' }
+if(-not $AccountFile){ $AccountFile = Join-Path $script:RootDir 'pet-account.json' }
 $script:dataFile = $DataFile
 $script:configPath = $ConfigFile
+$script:accountPath = $AccountFile
 $script:statePath = Join-Path $script:RootDir 'pet-state.json'
 
 # 让 TLS 1.2 可用（老系统默认可能没有）
@@ -228,8 +234,184 @@ function Write-DataJson([string]$path, $obj){
   } catch {}
 }
 
+# ==================== 本机账户桥接（接收盯盘台页面推送的当前账户数据） ====================
+function Find-Bytes([byte[]]$bytes, [int]$start, [byte[]]$pattern){
+  $last = $bytes.Length - $pattern.Length
+  for($i = $start; $i -le $last; $i++){
+    $ok = $true
+    for($j = 0; $j -lt $pattern.Length; $j++){
+      if($bytes[$i + $j] -ne $pattern[$j]){ $ok = $false; break }
+    }
+    if($ok){ return $i }
+  }
+  return -1
+}
+
+function Send-BridgeResponse($stream, [int]$code, [string]$status, [string]$json){
+  try {
+    $body = [System.Text.Encoding]::UTF8.GetBytes($json)
+    $head = "HTTP/1.1 $code $status`r`n" +
+      "Content-Type: application/json; charset=utf-8`r`n" +
+      "Access-Control-Allow-Origin: *`r`n" +
+      "Access-Control-Allow-Methods: POST, GET, OPTIONS`r`n" +
+      "Access-Control-Allow-Headers: Content-Type`r`n" +
+      "Access-Control-Allow-Private-Network: true`r`n" +
+      "Cache-Control: no-store`r`n" +
+      "Content-Length: " + $body.Length + "`r`n" +
+      "Connection: close`r`n`r`n"
+    $hb = [System.Text.Encoding]::ASCII.GetBytes($head)
+    $stream.Write($hb, 0, $hb.Length)
+    if($body.Length -gt 0){ $stream.Write($body, 0, $body.Length) }
+    $stream.Flush()
+  } catch {}
+}
+
+function Read-BridgeRequest($stream){
+  $ms = New-Object System.IO.MemoryStream
+  $buf = New-Object byte[] 4096
+  $sep = [byte[]]@(13, 10, 13, 10)
+  $headEnd = -1
+  $checked = 0
+  while($true){
+    $n = $stream.Read($buf, 0, $buf.Length)
+    if($n -le 0){ break }
+    $ms.Write($buf, 0, $n)
+    if($ms.Length -gt 300000){ break }
+    $arr = $ms.ToArray()
+    $s = [Math]::Max(0, $checked - 3)
+    $pos = Find-Bytes $arr $s $sep
+    if($pos -ge 0){ $headEnd = $pos; break }
+    $checked = $arr.Length
+  }
+  if($headEnd -lt 0){ return $null }
+  $all = $ms.ToArray()
+  $headText = [System.Text.Encoding]::ASCII.GetString($all, 0, $headEnd)
+  $lines = $headText -split '[\r\n]+'
+  if($lines.Length -lt 1){ return $null }
+  $parts = $lines[0].Trim() -split ' '
+  if($parts.Length -lt 2){ return $null }
+  $method = $parts[0].ToUpper()
+  $path = ($parts[1] -split '\?')[0]
+  $contentLength = 0
+  for($i = 1; $i -lt $lines.Length; $i++){
+    $ln = $lines[$i]
+    $idx = $ln.IndexOf(':')
+    if($idx -gt 0){
+      $k = $ln.Substring(0, $idx).Trim().ToLower()
+      if($k -eq 'content-length'){
+        $v = 0
+        if([int]::TryParse($ln.Substring($idx + 1).Trim(), [ref]$v)){ $contentLength = $v }
+      }
+    }
+  }
+  if($contentLength -lt 0 -or $contentLength -gt 262144){
+    return @{ method = $method; path = $path; body = ''; tooBig = $true }
+  }
+  $bodyStart = $headEnd + 4
+  $ms.Position = $ms.Length
+  while(($ms.Length - $bodyStart) -lt $contentLength){
+    $n = $stream.Read($buf, 0, $buf.Length)
+    if($n -le 0){ break }
+    $ms.Write($buf, 0, $n)
+  }
+  $all = $ms.ToArray()
+  $avail = [Math]::Min($contentLength, [Math]::Max(0, $all.Length - $bodyStart))
+  $body = ''
+  if($avail -gt 0){ $body = [System.Text.Encoding]::UTF8.GetString($all, $bodyStart, $avail) }
+  return @{ method = $method; path = $path; body = $body; tooBig = $false }
+}
+
+function Save-AccountPayload([string]$path, [string]$body){
+  try {
+    if(-not $body){ return $false }
+    $j = ConvertFrom-Json $body
+    if(-not $j){ return $false }
+    $wl = @()
+    foreach($w in @($j.watchlist)){
+      if(-not $w){ continue }
+      $c = ([string]$w.code).Trim()
+      if($c -notmatch '^\d{6}$'){ continue }
+      $nm = ([string]$w.name).Trim()
+      if($nm.Length -gt 24){ $nm = $nm.Substring(0, 24) }
+      $wl += @{ code = $c; name = $nm }
+      if($wl.Count -ge 60){ break }
+    }
+    if($wl.Count -le 0){ return $false }
+    $hold = @{}
+    if($j.holdings){
+      foreach($p in $j.holdings.PSObject.Properties){
+        if($p.Name -notmatch '^\d{6}$'){ continue }
+        $qty = To-Num $p.Value.qty
+        $cost = To-Num $p.Value.cost
+        if($qty -gt 0){ $hold[$p.Name] = @{ qty = $qty; cost = $cost } }
+      }
+    }
+    $user = ([string]$j.user).Trim()
+    if($user.Length -gt 20){ $user = $user.Substring(0, 20) }
+    $acct = @{
+      at = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
+      user = $user
+      watchlist = $wl
+      holdings = $hold
+      cash = (To-Num $j.cash)
+    }
+    $json = ConvertTo-Json -InputObject $acct -Depth 6 -Compress
+    $tmp = $path + '.tmp'
+    [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    if(Test-Path $path){ [IO.File]::Delete($path) }
+    [IO.File]::Move($tmp, $path)
+    return $true
+  } catch { return $false }
+}
+
+function Run-BridgeLoop([string]$AccountFile, [int]$Port){
+  $listener = $null
+  $tries = 0
+  while(-not $listener -and $tries -lt 5){
+    try {
+      $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $Port)
+      $listener.Start()
+    } catch {
+      $listener = $null
+      $tries++
+      Start-Sleep -Milliseconds 800
+    }
+  }
+  if(-not $listener){ exit 0 }
+  while($true){
+    $client = $null
+    try {
+      $client = $listener.AcceptTcpClient()
+      $stream = $client.GetStream()
+      $stream.ReadTimeout = 3000
+      $stream.WriteTimeout = 3000
+      $req = Read-BridgeRequest $stream
+      if($req){
+        if($req.tooBig){
+          Send-BridgeResponse $stream 413 'Payload Too Large' '{"ok":false,"error":"too_large"}'
+        } elseif($req.method -eq 'OPTIONS'){
+          Send-BridgeResponse $stream 204 'No Content' ''
+        } elseif($req.method -eq 'POST' -and ($req.path -eq '/sync' -or $req.path -eq '/')){
+          if(Save-AccountPayload $AccountFile $req.body){
+            Send-BridgeResponse $stream 200 'OK' '{"ok":true}'
+          } else {
+            Send-BridgeResponse $stream 400 'Bad Request' '{"ok":false,"error":"bad_payload"}'
+          }
+        } elseif($req.method -eq 'GET' -and $req.path -eq '/ping'){
+          Send-BridgeResponse $stream 200 'OK' '{"ok":true,"app":"dingpantai-pet"}'
+        } else {
+          Send-BridgeResponse $stream 404 'Not Found' '{"ok":false,"error":"not_found"}'
+        }
+      }
+    } catch {
+    } finally {
+      try { if($client){ $client.Close() } } catch {}
+    }
+  }
+}
+
 function Run-FetchLoop {
-  param([string]$DataFile, [string]$ConfigFile, [switch]$Once)
+  param([string]$DataFile, [string]$ConfigFile, [string]$AccountFile = '', [switch]$Once)
   $lastSentAt = [DateTime]::MinValue
   $breadth = $null
   $limits = $null
@@ -243,6 +425,37 @@ function Run-FetchLoop {
 
     $watch = @($cfg.watchlist)
     $idx = @($cfg.indexes)
+    # 有账户同步文件时，按账户的自选 / 持仓拉取行情（与界面展示保持一致）
+    if($AccountFile -and (Test-Path $AccountFile)){
+      try {
+        $aj = ConvertFrom-Json ([IO.File]::ReadAllText($AccountFile, [System.Text.Encoding]::UTF8))
+        if($aj -and $aj.watchlist){
+          $aw = @()
+          $aseen = @{}
+          foreach($w in @($aj.watchlist)){
+            if(-not $w){ continue }
+            $c = ConvertTo-PlainCode ([string]$w.code)
+            if($c -notmatch '^\d{6}$' -or $aseen.ContainsKey($c)){ continue }
+            $aseen[$c] = $true
+            $nm = [string]$w.name
+            if(-not $nm -or $nm -eq $c){ $nm = $c }
+            $aw += @{ code = $c; name = $nm }
+            if($aw.Count -ge 60){ break }
+          }
+          if($aj.holdings -and $aw.Count -lt 60){
+            foreach($p in $aj.holdings.PSObject.Properties){
+              $c = [string]$p.Name
+              if($c -notmatch '^\d{6}$' -or $aseen.ContainsKey($c)){ continue }
+              if((To-Num $p.Value.qty) -le 0){ continue }
+              $aseen[$c] = $true
+              $aw += @{ code = $c; name = $c }
+              if($aw.Count -ge 60){ break }
+            }
+          }
+          if($aw.Count -gt 0){ $watch = $aw }
+        }
+      } catch {}
+    }
     $txList = @()
     foreach($w in $idx){ if($w.code){ $txList += (ConvertTo-IndexCode ([string]$w.code)) } }
     foreach($w in $watch){ if($w.code){ $txList += (ConvertTo-TxCode (ConvertTo-PlainCode ([string]$w.code))) } }
@@ -267,7 +480,7 @@ function Run-FetchLoop {
           if($map.ContainsKey($tx)){
             $it = $map[$tx]
             $nm = [string]$w.name
-            if(-not $nm){ $nm = $it.name }
+            if(-not $nm -or $nm -eq [string]$it.code){ $nm = $it.name }
             $qlist += @{
               code = $it.code; tx = $tx; name = $nm; price = $it.price; pre = $it.pre
               pct = $it.pct; chg = $it.chg; high = $it.high; low = $it.low; amt = $it.amt; time = $it.time
@@ -317,12 +530,16 @@ function Run-FetchLoop {
 }
 
 if($FetchLoop){
-  Run-FetchLoop -DataFile $DataFile -ConfigFile $ConfigFile -Once:$FetchOnce
+  Run-FetchLoop -DataFile $DataFile -ConfigFile $ConfigFile -AccountFile $AccountFile -Once:$FetchOnce
   exit 0
 }
 if($FetchOnce){
-  Run-FetchLoop -DataFile $DataFile -ConfigFile $ConfigFile -Once:$true
+  Run-FetchLoop -DataFile $DataFile -ConfigFile $ConfigFile -AccountFile $AccountFile -Once:$true
   try { [IO.File]::ReadAllText($DataFile, [System.Text.Encoding]::UTF8) | Write-Output } catch {}
+  exit 0
+}
+if($BridgeLoop){
+  Run-BridgeLoop -AccountFile $AccountFile -Port $Port
   exit 0
 }
 
@@ -429,10 +646,12 @@ $xaml = @'
         </Border.Effect>
         <StackPanel>
           <Grid Margin="0,0,0,6">
-            <TextBlock Text="自选 / 持仓" FontSize="10" FontWeight="Bold" Foreground="#64748B" HorizontalAlignment="Left"/>
+            <TextBlock x:Name="WatchTitle" Text="自选 / 持仓" FontSize="10" FontWeight="Bold" Foreground="#64748B" HorizontalAlignment="Left" TextTrimming="CharacterEllipsis" Margin="0,0,64,0"/>
             <TextBlock x:Name="DataTime" Text="连接中…" FontSize="9" Foreground="#94A3B8" HorizontalAlignment="Right"/>
           </Grid>
-          <StackPanel x:Name="WatchRows"/>
+          <ScrollViewer x:Name="WatchScroll" MaxHeight="238" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel x:Name="WatchRows"/>
+          </ScrollViewer>
         </StackPanel>
       </Border>
 
@@ -482,7 +701,7 @@ $script:flatBg = New-Brush '#EEF2F6'
 $script:rowBg = New-Brush '#F4F7FB'
 
 # 命名元素索引
-$script:namedList = @('Bubble','BubbleText','PetRoot','WatchCard','SentCard','DataTime','WatchRows','IdxGrid','SentLine','MoodPill','MoodText','PetScale','PetShift','EyeL','EyeR','EyeHL','EyeHR','ClosedL','ClosedR','HappyL','HappyR','BrowL','BrowR','BigEyeL','BigEyeR','BigHL','BigHR','MouthN','MouthHappy','MouthSad','MouthO','Sweat','Zzz')
+$script:namedList = @('Bubble','BubbleText','PetRoot','WatchCard','SentCard','DataTime','WatchTitle','WatchRows','IdxGrid','SentLine','MoodPill','MoodText','PetScale','PetShift','EyeL','EyeR','EyeHL','EyeHR','ClosedL','ClosedR','HappyL','HappyR','BrowL','BrowR','BigEyeL','BigEyeR','BigHL','BigHR','MouthN','MouthHappy','MouthSad','MouthO','Sweat','Zzz')
 $script:els = @{}
 foreach($n in $script:namedList){
   try { $script:els[$n] = $script:win.FindName($n) } catch { $script:els[$n] = $null }
@@ -518,6 +737,13 @@ $script:dataMtime = [DateTime]::MinValue
 $script:collapsed = $false
 $script:placed = $false
 $script:fetcher = $null
+$script:bridge = $null
+$script:acctUser = ''
+$script:usingAcct = $false
+$script:effWatch = @()
+$script:acctSig = ''
+$script:acctMtime = [DateTime]::MinValue
+$script:acctAnnounced = $false
 
 # ==================== 工具 ====================
 function Set-Text($el, [string]$text){
@@ -630,13 +856,120 @@ function Set-Cooldown([string]$key){
   $script:cooldowns[$key] = Get-Date
 }
 
+# ==================== 账户同步（来自盯盘台页面推送的 pet-account.json） ====================
+function Apply-AccountData($acct){
+  if(-not $acct){ return }
+  $old = @{}
+  foreach($w in @($script:cfg.watchlist)){
+    if($w -and $w.code){ $old[(ConvertTo-PlainCode ([string]$w.code))] = $w }
+  }
+  $hold = @{}
+  if($acct.holdings){
+    foreach($p in $acct.holdings.PSObject.Properties){
+      $hold[[string]$p.Name] = @{ qty = (To-Num $p.Value.qty); cost = (To-Num $p.Value.cost) }
+    }
+  }
+  $list = @()
+  $seen = @{}
+  foreach($w in @($acct.watchlist)){
+    if(-not $w){ continue }
+    $code = ConvertTo-PlainCode ([string]$w.code)
+    if($code -notmatch '^\d{6}$' -or $seen.ContainsKey($code)){ continue }
+    $seen[$code] = $true
+    $nm = ([string]$w.name).Trim()
+    if(-not $nm){ $nm = $code }
+    $qty = 0.0; $cost = 0.0
+    if($hold.ContainsKey($code)){
+      $qty = [double]$hold[$code].qty
+      $cost = [double]$hold[$code].cost
+    }
+    if($qty -le 0){ $qty = 0.0; $cost = 0.0 }
+    $hi = 0.0; $lo = 0.0
+    if($old.ContainsKey($code)){
+      $hi = [double]$old[$code].alertHigh
+      $lo = [double]$old[$code].alertLow
+    }
+    $list += @{ code = $code; name = $nm; cost = $cost; qty = $qty; alertHigh = $hi; alertLow = $lo }
+    if($list.Count -ge 60){ break }
+  }
+  if($list.Count -lt 60){
+    foreach($code in @($hold.Keys)){
+      if($seen.ContainsKey($code)){ continue }
+      $qty = [double]$hold[$code].qty
+      if($qty -le 0){ continue }
+      $seen[$code] = $true
+      $hi = 0.0; $lo = 0.0
+      $nm = $code
+      if($old.ContainsKey($code)){
+        $hi = [double]$old[$code].alertHigh
+        $lo = [double]$old[$code].alertLow
+        if($old[$code].name){ $nm = [string]$old[$code].name }
+      }
+      $list += @{ code = $code; name = $nm; cost = [double]$hold[$code].cost; qty = $qty; alertHigh = $hi; alertLow = $lo }
+      if($list.Count -ge 60){ break }
+    }
+  }
+  if($list.Count -le 0){ return }
+  $user = ([string]$acct.user).Trim()
+  $sigParts = @()
+  foreach($it in $list){
+    $sigParts += ("{0}|{1}|{2}|{3}|{4}|{5}" -f $it.code, $it.name, $it.cost, $it.qty, $it.alertHigh, $it.alertLow)
+  }
+  $sig = ($sigParts -join ';') + '#' + $user
+  if($sig -eq $script:acctSig){ return }
+  $first = -not $script:acctAnnounced
+  $userChanged = ($user -ne $script:acctUser)
+  $script:acctSig = $sig
+  $script:effWatch = $list
+  $script:usingAcct = $true
+  $script:acctUser = $user
+  $title = '自选 / 持仓'
+  if($user){ $title = '自选 / 持仓 · ' + $user }
+  Set-Text $script:els['WatchTitle'] $title
+  try {
+    if($script:els['WatchTitle']){
+      $tip = '同步自盯盘台账户'
+      if($user){ $tip = '同步自盯盘台账户：' + $user }
+      try { $atMs = [long]$acct.at; if($atMs -gt 0){ $tip += ' · ' + [DateTimeOffset]::FromUnixTimeMilliseconds($atMs).LocalDateTime.ToString('HH:mm:ss') } } catch {}
+      $script:els['WatchTitle'].ToolTip = $tip
+    }
+  } catch {}
+  Build-WatchRows
+  if($script:lastData){ Apply-Data $script:lastData }
+  if($userChanged -or $first){
+    $script:acctAnnounced = $true
+    $msg = '已同步盯盘台账户的自选 / 持仓'
+    if($user){ $msg = '已同步账户「' + $user + '」的自选 / 持仓' }
+    Show-Bubble $msg 3.5 -Calm
+  }
+}
+
+function Load-AccountFile {
+  try {
+    if(-not $script:accountPath -or -not (Test-Path $script:accountPath)){ return }
+    $fi = Get-Item $script:accountPath -ErrorAction Stop
+    if($fi.LastWriteTimeUtc -eq $script:acctMtime){ return }
+    $raw = ''
+    try { $raw = [IO.File]::ReadAllText($script:accountPath, [System.Text.Encoding]::UTF8) } catch { $raw = '' }
+    if(-not $raw){ return }
+    $acct = ConvertFrom-Json $raw
+    $script:acctMtime = $fi.LastWriteTimeUtc
+    Apply-AccountData $acct
+  } catch {}
+}
+
 # ==================== 渲染 ====================
+function Get-WatchList {
+  if($script:usingAcct -and @($script:effWatch).Count -gt 0){ return @($script:effWatch) }
+  return @($script:cfg.watchlist)
+}
+
 function Build-WatchRows {
   $panel = $script:els['WatchRows']
   if(-not $panel){ return }
   $panel.Children.Clear()
   $script:watchRefs = @{}
-  foreach($w in @($script:cfg.watchlist)){
+  foreach($w in @(Get-WatchList)){
     $code = [string]$w.code
     if(-not $code){ continue }
     $rowBorder = New-Object System.Windows.Controls.Border
@@ -825,6 +1158,9 @@ function Apply-Data($data){
     $r = $script:watchRefs[$code]
     $price = [double]$q.price
     $pct = [double]$q.pct
+    if($r.Name -and [string]$r.Item.name -eq $code -and $q.name){
+      Set-Text $r.Name ([string]$q.name)
+    }
     Set-Text $r.Price (Format-Price $price $code)
     Set-Text $r.Pct (Format-Pct $pct)
     if($pct -gt 0.0001){ $r.Pct.Foreground = $script:upBrush; $r.PctBg.Background = $script:upBg }
@@ -992,6 +1328,8 @@ function Show-Summary {
 # ==================== 主循环（UI 定时器） ====================
 function Tick-All {
   $now = Get-Date
+  # 0) 账户同步文件（盯盘台页面推送）
+  Load-AccountFile
   # 1) 读取数据文件
   try {
     if(Test-Path $script:dataFile){
@@ -1146,6 +1484,9 @@ $script:win.Add_Closing({
   try {
     if($script:fetcher -and -not $script:fetcher.HasExited){ Stop-Process -Id $script:fetcher.Id -Force -ErrorAction SilentlyContinue }
   } catch {}
+  try {
+    if($script:bridge -and -not $script:bridge.HasExited){ Stop-Process -Id $script:bridge.Id -Force -ErrorAction SilentlyContinue }
+  } catch {}
   try { if($script:timer){ $script:timer.Stop() } } catch {}
   try { $script:mutex.ReleaseMutex() } catch {}
 })
@@ -1160,7 +1501,17 @@ try {
   if($mi){
     $mi.Add_Click({
       $script:cfg = Read-PetConfig $script:configPath
-      Build-WatchRows
+      $script:acctMtime = [DateTime]::MinValue
+      $script:acctSig = ''
+      if(Test-Path $script:accountPath){
+        Load-AccountFile
+      } else {
+        $script:usingAcct = $false
+        $script:effWatch = @()
+        $script:acctUser = ''
+        Set-Text $script:els['WatchTitle'] '自选 / 持仓'
+        Build-WatchRows
+      }
       Build-IndexCells
       $script:dataMtime = [DateTime]::MinValue
       Show-Bubble '配置已重新载入' 2.5 -Calm
@@ -1187,8 +1538,13 @@ try {
 
 # 启动数据子进程（隐藏窗口）
 try {
-  $argStr = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -FetchLoop -DataFile "{1}" -ConfigFile "{2}"' -f $PSCommandPath, $script:dataFile, $script:configPath
+  $argStr = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -FetchLoop -DataFile "{1}" -ConfigFile "{2}" -AccountFile "{3}"' -f $PSCommandPath, $script:dataFile, $script:configPath, $script:accountPath
   $script:fetcher = Start-Process -FilePath 'powershell.exe' -ArgumentList $argStr -WindowStyle Hidden -PassThru
+} catch {}
+# 启动本机账户桥接子进程（隐藏窗口，仅监听 127.0.0.1）
+try {
+  $bridgeArgs = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -BridgeLoop -AccountFile "{1}" -Port {2}' -f $PSCommandPath, $script:accountPath, $Port
+  $script:bridge = Start-Process -FilePath 'powershell.exe' -ArgumentList $bridgeArgs -WindowStyle Hidden -PassThru
 } catch {}
 
 # 主定时器
@@ -1225,6 +1581,9 @@ try {
 } finally {
   try {
     if($script:fetcher -and -not $script:fetcher.HasExited){ Stop-Process -Id $script:fetcher.Id -Force -ErrorAction SilentlyContinue }
+  } catch {}
+  try {
+    if($script:bridge -and -not $script:bridge.HasExited){ Stop-Process -Id $script:bridge.Id -Force -ErrorAction SilentlyContinue }
   } catch {}
   try { $script:mutex.ReleaseMutex() } catch {}
   try { $script:mutex.Dispose() } catch {}
