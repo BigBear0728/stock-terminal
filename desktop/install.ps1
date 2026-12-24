@@ -13,7 +13,7 @@ $srcDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent $srcDir
 $defaultDir = Join-Path $env:LOCALAPPDATA 'Programs\DingPaiTai'
 
-$version = '2.1.3'
+$version = '2.1.4'
 try {
   $pkg = Join-Path $repoRoot 'package.json'
   if(Test-Path $pkg){ $version = [string](Get-Content $pkg -Raw -Encoding UTF8 | ConvertFrom-Json).version }
