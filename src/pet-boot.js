@@ -70,6 +70,88 @@
   }
   function prefixOf(key){ return 'dp_u_' + encodeURIComponent(ukey(key)) + '::'; }
 
+  function cleanLevelList(arr){
+    var clean = [];
+    if(!arr || !arr.length) return clean;
+    for(var i = 0; i < arr.length; i++){
+      var lv = arr[i];
+      var p = lv ? Number(lv.p) : NaN;
+      if(!(p > 0)) continue;
+      clean.push({ p:p, t:String(lv.t || '我的价位').slice(0, 16) });
+      if(clean.length >= 20) break;
+    }
+    return clean;
+  }
+
+  function cleanLevelsMap(map, wl){
+    var out = {};
+    var codes = {};
+    (wl || []).forEach(function(w){ if(w && w.code) codes[String(w.code)] = 1; });
+    for(var c in (map || {})){
+      if(!codes[c]) continue;
+      var clean = cleanLevelList(map[c]);
+      if(clean.length) out[c] = clean;
+    }
+    return out;
+  }
+
+  function readCustomLevels(key){
+    var pre = prefixOf(key);
+    var map = {};
+    try{
+      var cfg = JSON.parse(lsGet(pre + 'dp_watch_cfg_v1') || '{}') || {};
+      var cus = cfg.custom || {};
+      for(var c in cus){
+        var clean = cleanLevelList(cus[c]);
+        if(clean.length) map[String(c)] = clean;
+      }
+    }catch(e){}
+    return map;
+  }
+
+  function writeCustomLevels(key, levels){
+    var pre = prefixOf(key);
+    try{
+      var cfg = {};
+      try{ cfg = JSON.parse(lsGet(pre + 'dp_watch_cfg_v1') || '{}') || {}; }catch(e){ cfg = {}; }
+      var out = {};
+      for(var c in (levels || {})){
+        var clean = cleanLevelList(levels[c]);
+        if(clean.length) out[String(c)] = clean;
+      }
+      cfg.custom = out;
+      lsSet(pre + 'dp_watch_cfg_v1', JSON.stringify(cfg));
+    }catch(e){}
+  }
+
+  function mergeLevels(a, b){
+    var out = {};
+    function addFrom(map){
+      for(var c in (map || {})){
+        var arr = cleanLevelList(map[c]);
+        if(!arr.length) continue;
+        var cur = out[c] || (out[c] = []);
+        for(var i = 0; i < arr.length; i++){
+          var dup = false;
+          for(var j = 0; j < cur.length; j++){
+            if(Math.abs(cur[j].p - arr[i].p) < 0.0001){ dup = true; break; }
+          }
+          if(!dup) cur.push(arr[i]);
+        }
+      }
+    }
+    addFrom(a);
+    addFrom(b);
+    return out;
+  }
+
+  function watchWithLevels(wl, levels){
+    return (wl || []).map(function(w){
+      var lv = (levels && levels[w.code]) ? levels[w.code] : [];
+      return { code:String(w.code), name:String(w.name || ''), alertLevels:lv };
+    });
+  }
+
   function readLocalSnapshot(key){
     var pre = prefixOf(key);
     var wl = [], seen = {};
@@ -96,14 +178,24 @@
       var cv = parseFloat(lsGet(pre + 'dp_cash_v1'));
       if(!isNaN(cv)) cash = cv;
     }catch(e){}
-    return { watchlist:wl, holdings:hs, cash:cash };
+    var levels = cleanLevelsMap(readCustomLevels(key), wl);
+    return { watchlist:wl, holdings:hs, cash:cash, levels:levels };
   }
 
   function normalizePetSnapshot(snap){
     var wl = [], seen = {};
+    var levels = {};
     ((snap && snap.watchlist) || []).forEach(function(w){
-      if(w && w.code && !seen[w.code]){ seen[w.code] = 1; wl.push({ code:String(w.code), name:String(w.name || '') }); }
+      if(w && w.code && !seen[w.code]){
+        seen[w.code] = 1;
+        wl.push({ code:String(w.code), name:String(w.name || '') });
+        if(w.alertLevels){
+          var clean = cleanLevelList(w.alertLevels);
+          if(clean.length) levels[String(w.code)] = clean;
+        }
+      }
     });
+    levels = cleanLevelsMap(levels, wl);
     var hs = {};
     var ho = (snap && snap.holdings) || {};
     for(var c in ho){
@@ -111,7 +203,7 @@
       if(h && h.qty > 0) hs[c] = { qty:h.qty, cost:h.cost || 0 };
     }
     var cash = (snap && snap.cash !== undefined) ? (Number(snap.cash) || 0) : 0;
-    return { watchlist:wl, holdings:hs, cash:cash };
+    return { watchlist:wl, holdings:hs, cash:cash, levels:levels };
   }
 
   function dataSig(snap){
@@ -123,7 +215,13 @@
       var h = ho[c];
       if(h && h.qty > 0) hs.push(c + ':' + h.qty + ':' + (h.cost || 0));
     });
-    return wl + '|' + hs.join(',') + '|' + (Number(snap.cash) || 0);
+    var lv = [];
+    var lvm = snap.levels || {};
+    Object.keys(lvm).sort().forEach(function(c){
+      var arr = lvm[c] || [];
+      if(arr.length) lv.push(c + ':' + arr.map(function(x){ return x.p + '@' + (x.t || ''); }).join(','));
+    });
+    return wl + '|' + hs.join(',') + '|' + (Number(snap.cash) || 0) + '|' + lv.join(';');
   }
 
   function writeLocalSnapshot(key, snap){
@@ -133,6 +231,7 @@
     })));
     lsSet(pre + 'dp_holdings_v1', JSON.stringify(snap.holdings || {}));
     lsSet(pre + 'dp_cash_v1', String(snap.cash !== undefined ? snap.cash : 0));
+    writeCustomLevels(key, snap.levels || {});
   }
 
   function ensureLocalUser(user){
@@ -170,7 +269,8 @@
       var k = ukey(u.name);
       if(!k) continue;
       users[k] = { name:u.name, salt:u.salt, hash:u.hash, created:u.created || 0 };
-      accounts[k] = readLocalSnapshot(k);
+      var ls = readLocalSnapshot(k);
+      accounts[k] = { watchlist:watchWithLevels(ls.watchlist, ls.levels), holdings:ls.holdings, cash:ls.cash };
     }
     return { users:users, accounts:accounts };
   }
@@ -204,7 +304,24 @@
       localName = s.active.user.name;
       lastSyncedSig = dataSig(normalizePetSnapshot(s.active.account || {}));
     } else if(S.active){
-      lastSyncedSig = dataSig(readLocalSnapshot(localName));
+      var petSnap = normalizePetSnapshot(s.active.account || {});
+      var localSnap = readLocalSnapshot(localName);
+      // 平台「我的价位」与桌宠价位合并：桌宠已有优先，平台本地新增的价位同步进桌宠
+      var mergedLevels = cleanLevelsMap(mergeLevels(petSnap.levels, localSnap.levels), petSnap.watchlist);
+      var mergedSig = dataSig({ watchlist:petSnap.watchlist, holdings:petSnap.holdings, cash:petSnap.cash, levels:mergedLevels });
+      if(mergedSig !== dataSig(petSnap)){
+        var pr = syncXhr('POST', '/account', JSON.stringify({
+          user:s.active.user.name,
+          watchlist:watchWithLevels(petSnap.watchlist, mergedLevels),
+          holdings:petSnap.holdings,
+          cash:petSnap.cash
+        }));
+        if(pr && pr.ok){
+          petSnap = { watchlist:petSnap.watchlist, holdings:petSnap.holdings, cash:petSnap.cash, levels:mergedLevels };
+        }
+      }
+      writeLocalSnapshot(localName, petSnap);
+      lastSyncedSig = dataSig(petSnap);
     }
     // 浏览器里已有、桌宠还没有的本机账户：迁移进桌宠（桌宠已有账户时只合并缺失账户）
     var all = readUsersRaw();
@@ -286,7 +403,7 @@
       lastPushAt = Date.now();
       var body = JSON.stringify({
         user:s.active.user.name,
-        watchlist:localSnap.watchlist,
+        watchlist:watchWithLevels(localSnap.watchlist, localSnap.levels),
         holdings:localSnap.holdings,
         cash:localSnap.cash
       });

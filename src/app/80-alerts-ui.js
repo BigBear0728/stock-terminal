@@ -142,6 +142,7 @@ function bindWatchUI(){
     pxEl.value = ''; nmEl.value = '';
     renderCustomLevels();
     renderWatchLevels();
+    try{ if(window.DP_PET_SYNC && window.DP_PET_SYNC.tick) window.DP_PET_SYNC.tick(); }catch(e){}
   });
   /* 自定义关键位：删除（事件委托） */
   var cBox = $('#wpCustom');
@@ -153,7 +154,7 @@ function bindWatchUI(){
     var i = parseInt(del.getAttribute('data-del'), 10);
     var m = watchCfg.custom || {};
     var arr = m[st.cfg.code];
-    if(arr && arr[i]){ arr.splice(i, 1); saveWatchCfg(); renderCustomLevels(); renderWatchLevels(); }
+    if(arr && arr[i]){ arr.splice(i, 1); saveWatchCfg(); renderCustomLevels(); renderWatchLevels(); try{ if(window.DP_PET_SYNC && window.DP_PET_SYNC.tick) window.DP_PET_SYNC.tick(); }catch(e){} }
   });
   /* 回车快速添加 */
   var pxIn = $('#wpPx'), nmIn = $('#wpName');

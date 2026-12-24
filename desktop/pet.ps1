@@ -130,9 +130,9 @@ function Get-DefaultAccount {
     source = 'local'
     updatedAt = 0
     watchlist = @(
-      @{ code = '600519'; name = '贵州茅台'; alertHigh = 0.0; alertLow = 0.0 },
-      @{ code = '300750'; name = '宁德时代'; alertHigh = 0.0; alertLow = 0.0 },
-      @{ code = '510300'; name = '沪深300ETF'; alertHigh = 0.0; alertLow = 0.0 }
+      @{ code = '600519'; name = '贵州茅台'; alertHigh = 0.0; alertLow = 0.0; alertLevels = @() },
+      @{ code = '300750'; name = '宁德时代'; alertHigh = 0.0; alertLow = 0.0; alertLevels = @() },
+      @{ code = '510300'; name = '沪深300ETF'; alertHigh = 0.0; alertLow = 0.0; alertLevels = @() }
     )
     holdings = @{}
     cash = 0.0
@@ -228,6 +228,29 @@ function Write-SettingsFile([string]$path, $cfg){
   } catch { return $false }
 }
 
+function Normalize-PriceLevels($arr){
+  $out = @()
+  $seen = @{}
+  if($null -eq $arr){ return $out }
+  foreach($lv in @($arr)){
+    if(-not $lv){ continue }
+    $p = 0.0
+    if($null -ne $lv.p){ $p = To-Num $lv.p } elseif($null -ne $lv.price){ $p = To-Num $lv.price }
+    if($p -le 0){ continue }
+    $key = $p.ToString('0.00')
+    if($seen.ContainsKey($key)){ continue }
+    $seen[$key] = $true
+    $t = ''
+    if($null -ne $lv.t){ $t = ([string]$lv.t).Trim() }
+    if(-not $t -and $null -ne $lv.label){ $t = ([string]$lv.label).Trim() }
+    if(-not $t){ $t = '我的价位' }
+    if($t.Length -gt 16){ $t = $t.Substring(0, 16) }
+    $out += @{ p = $p; t = $t }
+    if($out.Count -ge 20){ break }
+  }
+  return $out
+}
+
 function Normalize-Account($j){
   $acct = @{ user = ''; source = 'local'; updatedAt = 0; watchlist = @(); holdings = @{}; cash = 0.0 }
   if(-not $j){ return $acct }
@@ -248,7 +271,8 @@ function Normalize-Account($j){
     $lo = To-Num $w.alertLow
     if($hi -lt 0){ $hi = 0.0 }
     if($lo -lt 0){ $lo = 0.0 }
-    $acct.watchlist += @{ code = $c; name = $nm; alertHigh = $hi; alertLow = $lo }
+    $lvls = @(Normalize-PriceLevels $w.alertLevels)
+    $acct.watchlist += @{ code = $c; name = $nm; alertHigh = $hi; alertLow = $lo; alertLevels = $lvls }
     if($acct.watchlist.Count -ge 60){ break }
   }
   if($j.holdings){
@@ -321,7 +345,8 @@ function Normalize-Snapshot($j){
     $lo = To-Num $w.alertLow
     if($hi -lt 0){ $hi = 0.0 }
     if($lo -lt 0){ $lo = 0.0 }
-    $snap.watchlist += @{ code = $c; name = $nm; alertHigh = $hi; alertLow = $lo }
+    $lvls = @(Normalize-PriceLevels $w.alertLevels)
+    $snap.watchlist += @{ code = $c; name = $nm; alertHigh = $hi; alertLow = $lo; alertLevels = $lvls }
     if($snap.watchlist.Count -ge 60){ break }
   }
   if($j.holdings){
@@ -442,7 +467,8 @@ function Save-ActiveSnapshot($acct){
     if(-not $store.users.ContainsKey($key) -and -not $store.snapshots.ContainsKey($key)){ return }
     $wl = @()
     foreach($w in @($acct.watchlist)){
-      $wl += @{ code = [string]$w.code; name = [string]$w.name; alertHigh = [double]$w.alertHigh; alertLow = [double]$w.alertLow }
+      $lvls = @(Normalize-PriceLevels $w.alertLevels)
+      $wl += @{ code = [string]$w.code; name = [string]$w.name; alertHigh = [double]$w.alertHigh; alertLow = [double]$w.alertLow; alertLevels = $lvls }
     }
     $hold = @{}
     foreach($c in @($acct.holdings.Keys)){
@@ -503,7 +529,8 @@ function Build-EffectiveWatch($acct){
     $hi = 0.0; $lo = 0.0
     if($null -ne $w.alertHigh){ $hi = [double]$w.alertHigh }
     if($null -ne $w.alertLow){ $lo = [double]$w.alertLow }
-    $list += @{ code = $code; name = $nm; cost = $cost; qty = $qty; alertHigh = $hi; alertLow = $lo }
+    $lvls = @(Normalize-PriceLevels $w.alertLevels)
+    $list += @{ code = $code; name = $nm; cost = $cost; qty = $qty; alertHigh = $hi; alertLow = $lo; alertLevels = $lvls }
     if($list.Count -ge 60){ break }
   }
   if($hold){
@@ -513,7 +540,7 @@ function Build-EffectiveWatch($acct){
       $h = $hold[$code]
       if(-not $h -or [double]$h.qty -le 0){ continue }
       $seen[$code] = $true
-      $list += @{ code = $code; name = $code; cost = [double]$h.cost; qty = [double]$h.qty; alertHigh = 0.0; alertLow = 0.0 }
+      $list += @{ code = $code; name = $code; cost = [double]$h.cost; qty = [double]$h.qty; alertHigh = 0.0; alertLow = 0.0; alertLevels = @() }
     }
   }
   return $list
@@ -837,7 +864,16 @@ function Update-ActiveAccountPayload([string]$usersPath, [string]$settingsPath, 
         $lo = [double]$oc.alertLow
         if(-not $nm){ $nm = [string]$oc.name }
       }
-      $wl += @{ code = $c; name = $nm; alertHigh = $hi; alertLow = $lo }
+      # 平台「我的价位」：优先使用本次同步的价位；旧版平台未携带该字段时保留原有价位
+      $lvls = @()
+      $hasLvField = $false
+      try { $hasLvField = ($null -ne $w.PSObject.Properties['alertLevels']) } catch {}
+      if($hasLvField){
+        $lvls = @(Normalize-PriceLevels $w.alertLevels)
+      } elseif($oc -and $oc.alertLevels){
+        $lvls = @(Normalize-PriceLevels $oc.alertLevels)
+      }
+      $wl += @{ code = $c; name = $nm; alertHigh = $hi; alertLow = $lo; alertLevels = $lvls }
       if($wl.Count -ge 60){ break }
     }
     $hold = @{}
@@ -1402,6 +1438,7 @@ $script:cooldowns = @{}
 $script:priceTriggered = @{}
 $script:alertHistory = New-Object System.Collections.ArrayList
 $script:priceHist = @{}
+$script:lastQuotePx = @{}
 $script:lastData = $null
 $script:dataMtime = [DateTime]::MinValue
 $script:collapsed = $false
@@ -1900,7 +1937,9 @@ function Apply-AccountData($acct, [switch]$Silent){
   $src = ([string]$acct.source).Trim()
   $sigParts = @()
   foreach($it in $list){
-    $sigParts += ("{0}|{1}|{2}|{3}|{4}|{5}" -f $it.code, $it.name, $it.cost, $it.qty, $it.alertHigh, $it.alertLow)
+    $lvs = @()
+    foreach($lv in @($it.alertLevels)){ if($lv){ $lvs += ($lv.p.ToString('0.00') + '@' + [string]$lv.t) } }
+    $sigParts += ("{0}|{1}|{2}|{3}|{4}|{5}|{6}" -f $it.code, $it.name, $it.cost, $it.qty, $it.alertHigh, $it.alertLow, ($lvs -join ','))
   }
   $sig = ($sigParts -join ';') + '#' + $user + '#' + $src
   $prevUser = ''
@@ -2419,6 +2458,7 @@ function Check-Alerts($data){
   $bUpRatio = [double]$script:cfg.breadthUp / 100.0
   $bDownRatio = [double]$script:cfg.breadthDown / 100.0
   $freshCount = 0
+  $todayStr = (Get-Date).ToString('yyyyMMdd')
   foreach($q in @($data.quotes)){
     if(-not $q){ continue }
     $code = [string]$q.code
@@ -2432,6 +2472,39 @@ function Check-Alerts($data){
     $cfgItem = $null
     if($script:watchRefs.ContainsKey($code)){ $cfgItem = $script:watchRefs[$code].Item }
     if($cfgItem -and $cfgItem.name){ $name = [string]$cfgItem.name }
+    # 平台「我的价位」：按价格穿越触发到价提醒（与平台关键位规则一致）
+    $prevPx = 0.0
+    $hasPrev = $false
+    if($script:lastQuotePx.ContainsKey($code)){
+      $spx = $script:lastQuotePx[$code]
+      if($spx -and [string]$spx.d -eq $todayStr){ $prevPx = [double]$spx.p; $hasPrev = $true }
+    }
+    $script:lastQuotePx[$code] = @{ d = $todayStr; p = $price }
+    if($cfgItem -and $al.price -and $hasPrev -and $prevPx -gt 0){
+      foreach($lv in @($cfgItem.alertLevels)){
+        if(-not $lv){ continue }
+        $lp = [double]$lv.p
+        if($lp -le 0){ continue }
+        $lt = [string]$lv.t
+        if(-not $lt){ $lt = '我的价位' }
+        $crossUp = ($prevPx -lt $lp -and $price -ge $lp)
+        $crossDown = ($prevPx -ge $lp -and $price -lt $lp)
+        if(-not $crossUp -and -not $crossDown){ continue }
+        $suffix = ':dn'
+        if($crossUp){ $suffix = ':up' }
+        $lk = $code + ':lv:' + $lp.ToString('0.0000') + $suffix
+        if(Test-Cooldown $lk $cdPrice){ continue }
+        $lpTxt = Format-Price $lp $code
+        if($crossUp){
+          Push-Alert 'price' $name ("站上 {0} {1}`n现价 {2}（{3}）" -f $lt, $lpTxt, (Format-Price $price $code), (Format-Pct $pct))
+        } else {
+          Push-Alert 'price' $name ("跌破 {0} {1}`n现价 {2}（{3}）" -f $lt, $lpTxt, (Format-Price $price $code), (Format-Pct $pct))
+        }
+        Set-RowAlert $code 'price'
+        Set-Cooldown $lk
+        Save-AlertState
+      }
+    }
     # 到价提醒：触发一次后需回落到阈值以内才重新生效
     if($cfgItem -and $al.price){
       $hi = [double]$cfgItem.alertHigh
@@ -3308,7 +3381,7 @@ $script:settingsXaml = @'
             <TextBlock x:Name="SetAddHint" VerticalAlignment="Center" Foreground="#94A3B8" FontSize="11" Margin="8,0,0,0"/>
           </StackPanel>
           <TextBlock Grid.Row="4" Margin="0,10,0,0" TextWrapping="Wrap" Foreground="#94A3B8" FontSize="11"
-                     Text="填了数量和成本才显示盈亏；到价为 0 表示不跟踪。桌宠是账户主体：打开平台会自动载入这里的自选 / 持仓，平台里的修改也会同步回来；已登录账户的账户名不可在这里修改。"/>
+                     Text="填了数量和成本才显示盈亏；到价为 0 表示不跟踪。平台「我的价位」会同步到这里的平台价位行，并按到价提醒触发。桌宠是账户主体：打开平台会自动载入这里的自选 / 持仓，平台里的修改也会同步回来；已登录账户的账户名不可在这里修改。"/>
         </Grid>
       </TabItem>
       <TabItem Header="提醒">
@@ -3475,7 +3548,7 @@ function Move-SettingsWatchRow($obj, [int]$dir){
   } catch {}
 }
 
-function Add-SettingsWatchRow([string]$code, [string]$name, [string]$qty, [string]$cost, [string]$hi, [string]$lo){
+function Add-SettingsWatchRow([string]$code, [string]$name, [string]$qty, [string]$cost, [string]$hi, [string]$lo, [array]$levels = @()){
   $panel = Get-SetEl 'SetWatchRows'
   if(-not $panel){ return }
   if($script:setRows.Count -eq 0){ $panel.Children.Clear() }
@@ -3516,8 +3589,25 @@ function Add-SettingsWatchRow([string]$code, [string]$name, [string]$qty, [strin
   $tbCode.Text = $code
   $tbCode.FontSize = 9.5
   $tbCode.Foreground = $script:mutedBrush
+  $tbLevels = New-Object System.Windows.Controls.TextBlock
+  $tbLevels.FontSize = 8.5
+  $tbLevels.Foreground = New-Brush '#B45309'
+  $tbLevels.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
+  $tbLevels.Margin = New-Object System.Windows.Thickness(0,1,0,0)
+  $tbLevels.Visibility = 'Collapsed'
+  $lvls = @($levels)
+  $lvParts = @()
+  foreach($lv in $lvls){
+    if($lv){ $lvParts += ($lv.p.ToString('0.###') + '（' + [string]$lv.t + '）') }
+  }
+  if($lvParts.Count -gt 0){
+    $tbLevels.Text = ('平台价位：' + ($lvParts -join ' · '))
+    $tbLevels.ToolTip = ("来自平台「我的价位」，同步为桌宠到价提醒：`n" + ($lvParts -join "`n"))
+    $tbLevels.Visibility = 'Visible'
+  }
   [void]$sp.Children.Add($tbName)
   [void]$sp.Children.Add($tbCode)
+  [void]$sp.Children.Add($tbLevels)
   [System.Windows.Controls.Grid]::SetColumn($sp, 0)
   [void]$row.Children.Add($sp)
 
@@ -3581,7 +3671,7 @@ function Add-SettingsWatchRow([string]$code, [string]$name, [string]$qty, [strin
   [System.Windows.Controls.Grid]::SetColumn($del, 6)
   [void]$row.Children.Add($del)
 
-  $obj = @{ code = $code; name = $name; Qty = $tbQty; Cost = $tbCost; Hi = $tbHi; Lo = $tbLo; Parent = $row; NameEl = $tbName }
+  $obj = @{ code = $code; name = $name; Qty = $tbQty; Cost = $tbCost; Hi = $tbHi; Lo = $tbLo; Parent = $row; NameEl = $tbName; AlertLevels = $lvls }
   $up.Tag = $obj
   $down.Tag = $obj
   $del.Tag = $obj
@@ -3800,7 +3890,7 @@ function Populate-SettingsUI {
       $hiTxt = '0'; $loTxt = '0'
       if([double]$w.alertHigh -gt 0){ $hiTxt = ([double]$w.alertHigh).ToString('0.###') }
       if([double]$w.alertLow -gt 0){ $loTxt = ([double]$w.alertLow).ToString('0.###') }
-      Add-SettingsWatchRow ([string]$w.code) ([string]$w.name) $qtyTxt $costTxt $hiTxt $loTxt
+      Add-SettingsWatchRow ([string]$w.code) ([string]$w.name) $qtyTxt $costTxt $hiTxt $loTxt @($w.alertLevels)
     }
   }
   if($e['SetAlertPrice']){ $e['SetAlertPrice'].IsChecked = [bool]$cfg.alerts.price }
@@ -3944,7 +4034,7 @@ function Save-SettingsFromUI {
       if($lt){ if(-not [double]::TryParse($lt, [ref]$lo) -or $lo -lt 0){ Show-SetMsg ($code + ' 的到价下限请填非负数字') -Err; return } }
       if($qty -gt 0 -and $cost -le 0){ Show-SetMsg ($code + ' 填了持仓数量时请同时填成本价') -Err; return }
       if($hi -gt 0 -and $lo -gt 0 -and $hi -lt $lo){ Show-SetMsg ($code + ' 的到价上限不能低于下限') -Err; return }
-      $wl += @{ code = $code; name = [string]$r.name; alertHigh = $hi; alertLow = $lo }
+      $wl += @{ code = $code; name = [string]$r.name; alertHigh = $hi; alertLow = $lo; alertLevels = @($r.AlertLevels) }
       if($qty -gt 0){ $hold[$code] = @{ qty = $qty; cost = $cost } }
     }
     $idx = @()
