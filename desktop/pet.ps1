@@ -1421,6 +1421,8 @@ $script:acctAnnounced = $false
 $script:watchRefs = @{}
 $script:idxRefs = @()
 $script:anchorBottom = $false
+$script:anchorBottomEdge = 0.0
+$script:mainFrame = $null
 $script:faceMode = ''
 $script:baseMood = 'normal'
 $script:blink = $false
@@ -2770,21 +2772,73 @@ function Set-Collapsed([bool]$v){
 function Clamp-WindowToScreen {
   try {
     if(-not $script:win){ return }
-    $vl = [double][System.Windows.SystemParameters]::VirtualScreenLeft
-    $vt = [double][System.Windows.SystemParameters]::VirtualScreenTop
-    $vw = [double][System.Windows.SystemParameters]::VirtualScreenWidth
-    $vh = [double][System.Windows.SystemParameters]::VirtualScreenHeight
+    $sc = 1.0
+    try { $sc = [Math]::Max(0.8, [Math]::Min(1.3, [double]$script:cfg.scale)) } catch {}
     $w = [double]$script:win.ActualWidth
-    if($w -le 0){ $w = 316 }
+    if($w -le 0){ $w = 316.0 * $sc }
     $h = [double]$script:win.ActualHeight
-    if($h -le 0){ $h = 220 }
-    $minVis = 60.0
+    if($h -le 0){ $h = 260.0 * $sc }
     $left = [double]$script:win.Left
     $top = [double]$script:win.Top
-    if($left -gt ($vl + $vw - $minVis)){ $left = $vl + $vw - $w }
-    if($left -lt ($vl - $w + $minVis)){ $left = $vl }
-    if($top -gt ($vt + $vh - $minVis)){ $top = $vt + $vh - $h }
-    if($top -lt ($vt - $h + $minVis)){ $top = $vt }
+    $screens = @()
+    try {
+      if(-not ('System.Windows.Forms.Screen' -as [type])){ Add-Type -AssemblyName System.Windows.Forms }
+      $screens = @([System.Windows.Forms.Screen]::AllScreens)
+    } catch { $screens = @() }
+    $src = $null
+    try { $src = [System.Windows.PresentationSource]::FromVisual($script:win) } catch {}
+    if($screens.Count -gt 0 -and $src -and $src.CompositionTarget){
+      try {
+        $toDev = $src.CompositionTarget.TransformToDevice
+        $fromDev = $src.CompositionTarget.TransformFromDevice
+        $p1 = $toDev.Transform((New-Object System.Windows.Point($left, $top)))
+        $p2 = $toDev.Transform((New-Object System.Windows.Point(($left + $w), ($top + $h))))
+        $pl = [double]$p1.X; $pt = [double]$p1.Y
+        $pw = [Math]::Max(1.0, [double]($p2.X - $p1.X))
+        $ph = [Math]::Max(1.0, [double]($p2.Y - $p1.Y))
+        $pr = $pl + $pw; $pb = $pt + $ph
+        # 按与各显示器实际工作区的重叠面积选择目标屏，避免落在多屏拼合出的空白区域
+        $best = $null; $bestScore = -1.0; $bestDist = [double]::MaxValue
+        foreach($s in $screens){
+          $b = $s.Bounds
+          $ix = [Math]::Max(0.0, [Math]::Min($pr, [double]$b.Right) - [Math]::Max($pl, [double]$b.Left))
+          $iy = [Math]::Max(0.0, [Math]::Min($pb, [double]$b.Bottom) - [Math]::Max($pt, [double]$b.Top))
+          $area = $ix * $iy
+          $cx = ($pl + $pr) / 2.0; $cy = ($pt + $pb) / 2.0
+          $sx = ([double]$b.Left + [double]$b.Right) / 2.0; $sy = ([double]$b.Top + [double]$b.Bottom) / 2.0
+          $dist = [Math]::Pow($cx - $sx, 2) + [Math]::Pow($cy - $sy, 2)
+          if($area -gt $bestScore -or ($area -eq $bestScore -and $dist -lt $bestDist)){
+            $bestScore = $area; $bestDist = $dist; $best = $s
+          }
+        }
+        if($best){
+          $wa = $best.WorkingArea
+          $nl = $pl; $nt = $pt
+          if($pw -le $wa.Width){
+            if($nl -lt $wa.Left){ $nl = [double]$wa.Left }
+            if($nl + $pw -gt $wa.Right){ $nl = [double]$wa.Right - $pw }
+          } else { $nl = [double]$wa.Left }
+          if($ph -le $wa.Height){
+            if($nt -lt $wa.Top){ $nt = [double]$wa.Top }
+            if($nt + $ph -gt $wa.Bottom){ $nt = [double]$wa.Bottom - $ph }
+          } else { $nt = [double]$wa.Top }
+          $d = $fromDev.Transform((New-Object System.Windows.Point($nl, $nt)))
+          $script:win.Left = $d.X
+          $script:win.Top = $d.Y
+          return
+        }
+      } catch {}
+    }
+    # 兜底：按主屏工作区（DIP）校正
+    $wa2 = [System.Windows.SystemParameters]::WorkArea
+    if($w -le $wa2.Width){
+      if($left -lt $wa2.Left){ $left = $wa2.Left }
+      if($left + $w -gt $wa2.Right){ $left = $wa2.Right - $w }
+    } else { $left = $wa2.Left }
+    if($h -le $wa2.Height){
+      if($top -lt $wa2.Top){ $top = $wa2.Top }
+      if($top + $h -gt $wa2.Bottom){ $top = $wa2.Bottom - $h }
+    } else { $top = $wa2.Top }
     $script:win.Left = $left
     $script:win.Top = $top
   } catch {}
@@ -2985,6 +3039,8 @@ function Show-PetWindow {
     $script:offHourHidden = $false
     if($script:cfg.autoHide -and -not (Test-IsTradingTime)){ $script:offHourOverride = $true }
     $script:win.Show()
+    Clamp-WindowToScreen
+    $script:anchorBottomEdge = [double]$script:win.Top + [double]$script:win.ActualHeight
     $script:win.Topmost = $true
     $script:win.Activate()
   } catch {}
@@ -3011,6 +3067,8 @@ function Update-TradingVisibility {
         $script:offHourHidden = $false
         if(-not $script:hidden){
           $script:win.Show()
+          Clamp-WindowToScreen
+          $script:anchorBottomEdge = [double]$script:win.Top + [double]$script:win.ActualHeight
           $script:win.Topmost = $true
           Write-PetLog 'off-hours shown'
         }
@@ -3028,7 +3086,12 @@ function Update-TradingVisibility {
       if($script:offHourHidden){
         $script:offHourHidden = $false
         if(-not $script:hidden){
-          try { $script:win.Show(); $script:win.Topmost = $true } catch {}
+          try {
+            $script:win.Show()
+            Clamp-WindowToScreen
+            $script:anchorBottomEdge = [double]$script:win.Top + [double]$script:win.ActualHeight
+            $script:win.Topmost = $true
+          } catch {}
           Write-PetLog 'off-hours shown'
         }
       }
@@ -3224,6 +3287,9 @@ function Apply-WindowAppearance {
       }
     }
     $script:win.Width = 316 * $sc
+    try { $script:win.UpdateLayout() } catch {}
+    Clamp-WindowToScreen
+    $script:anchorBottomEdge = [double]$script:win.Top + [double]$script:win.ActualHeight
   } catch {}
 }
 
@@ -4676,6 +4742,8 @@ $script:win.Add_MouseLeftButtonDown({
   if(([Math]::Abs($ex - $sx) + [Math]::Abs($ey - $sy)) -le 4){
     Show-Summary
   } else {
+    Clamp-WindowToScreen
+    $script:anchorBottomEdge = [double]$script:win.Top + [double]$script:win.ActualHeight
     Save-State
   }
 })
@@ -4690,6 +4758,7 @@ $script:win.Add_Loaded({
       $script:win.Top = $wa.Bottom - $script:win.ActualHeight - 16
     }
     Clamp-WindowToScreen
+    $script:anchorBottomEdge = [double]$script:win.Top + [double]$script:win.ActualHeight
     $script:anchorBottom = $true
     Start-Breathe
     if($script:hwnd -eq [IntPtr]::Zero){ Initialize-Hotkeys }
@@ -4705,13 +4774,11 @@ $script:win.Add_Loaded({
 $script:win.Add_SizeChanged({
   param($s, $e)
   try {
-    if($script:anchorBottom -and $e.PreviousSize.Height -gt 0){
+    if($script:anchorBottom -and $script:anchorBottomEdge -gt 0 -and $e.PreviousSize.Height -gt 0){
       $dh = $e.NewSize.Height - $e.PreviousSize.Height
       if([Math]::Abs($dh) -gt 0.5){
-        $top = $script:win.Top - $dh
-        $wa = [System.Windows.SystemParameters]::WorkArea
-        if($top -lt $wa.Top){ $top = $wa.Top }
-        $script:win.Top = $top
+        $script:win.Top = $script:anchorBottomEdge - [double]$e.NewSize.Height
+        Clamp-WindowToScreen
       }
     }
   } catch {}
@@ -4898,8 +4965,14 @@ if($Shot){
   $shotTimer.Start()
 }
 
+$script:win.Add_Closed({
+  try { if($script:mainFrame){ $script:mainFrame.Continue = $false } } catch {}
+})
 try {
-  [void]$script:win.ShowDialog()
+  # 主窗口用非模态显示 + DispatcherFrame，避免 Hide() 结束 ShowDialog 导致托盘隐藏/非交易时段自动隐藏时程序直接退出
+  $script:mainFrame = New-Object System.Windows.Threading.DispatcherFrame
+  $script:win.Show()
+  [System.Windows.Threading.Dispatcher]::PushFrame($script:mainFrame)
 } catch {
   $errFile = Join-Path $env:TEMP 'dingpantai-pet-error.log'
   try { [IO.File]::WriteAllText($errFile, "UI error: $($_.Exception.Message)`n$($_.ScriptStackTrace)") } catch {}
